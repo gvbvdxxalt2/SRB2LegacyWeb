@@ -44,7 +44,21 @@
 # Safe to use online
 # ------------------
 # NO_IPV6=1 - Disable IPv6 address support.
-# NOHW=1 - Disable OpenGL renderer.
+# NOHW=1 - Disable the hardware renderers (OpenGL and SDL GPU).
+# NOOPENGL=1 - Disable the OpenGL renderer, but keep the SDL GPU renderer.
+# NOSDLGPU=1 - Disable the SDL GPU renderer (Vulkan, Direct3D 12,
+#              Metal).
+# PRECOMPILED_SHADERS=1 - Use the SDL GPU renderer's precompiled Vulkan and
+#                         Metal shaders. Otherwise they are compiled during the
+#                         build, with shaderc and SPIRV-Cross, and the
+#                         precompiled ones are only used without them.
+#                         Direct3D 12's are always precompiled. HOSTCC and
+#                         HOST_PKG_CONFIG set what builds the shader tool when
+#                         cross compiling.
+# HAVE_SHADERC=1 - With the SDL GPU renderer, link with shaderc, so that the
+#                  GLSL shaders of addons can be used.
+# HAVE_SPIRV_CROSS=1 - With the SDL GPU renderer, link with SPIRV-Cross, so
+#                      that the shaders of addons can be used with Metal.
 # ZDEBUG=1 - Enable more detailed memory debugging
 # HAVE_MINIUPNPC=1 - Enable automated port forwarding.
 #                    Already enabled by default for 32-bit
@@ -120,9 +134,10 @@
 #
 # ZLIB_PKGCONFIG=, ZLIB_CFLAGS=, ZLIB_LDFLAGS=
 #
-# SDL_PKGCONFIG=
-# SDL_CONFIG= - sdl-config command.
+# SDL_PKGCONFIG= - SDL pkg-config package, default 'sdl3'.
 # SDL_CFLAGS=, SDL_LDFLAGS=
+# SDL_MIXER_PKGCONFIG= - default 'sdl3-mixer'.
+# SDL_MIXER_CFLAGS=, SDL_MIXER_LDFLAGS=
 
 clean_targets=cleandep clean distclean info
 
@@ -291,7 +306,7 @@ ifndef SILENT
 ifndef MAKE_RESTARTS
 ifndef destructive
 $(shell $(CC) -v)
-define flags =
+define flags
 
 CC ........ $(cc)
 
@@ -318,8 +333,11 @@ endif
 windres=$(WINDRES) $(WINDRESFLAGS)\
 	$(debug_opts) --include-dir=win32 -O coff
 
-%/ :
-	$(.)$(mkdir) $(call Windows_path,$@)
+# "dir/." rather than "dir/", whose slash make 3.81 drops;
+# precious, or make deletes them as intermediate files
+.PRECIOUS : %/.
+%/. :
+	$(.)$(mkdir) $(call Windows_path,$(@D))
 
 # this is needed so the target can be referenced in the
 # prerequisites
@@ -329,7 +347,7 @@ windres=$(WINDRES) $(WINDRESFLAGS)\
 unexport UPX
 
 # executable stripped of debugging symbols
-$(exe) : $(dbg) | $$(@D)/
+$(exe) : $(dbg) | $$(@D)/.
 ifndef MACOS
 	$(.)$(OBJCOPY) --strip-debug $< $@
 	$(.)-$(OBJCOPY) --add-gnu-debuglink=$< $@
@@ -340,7 +358,7 @@ ifdef UPX
 endif
 
 # original executable with debugging symbols
-$(dbg) : $(objects) | $$(@D)/
+$(dbg) : $(objects) | $$(@D)/.
 	$(call Echo,Linking $(@F)...)
 	$(.)$(LD) -o $@ $^ $(libs)
 
@@ -366,8 +384,8 @@ $(objdir)/win32/Srb2win.res : \
 # dependency recipe template
 # 1: source file suffix
 # 2: extra flags to gcc
-define _recipe =
-$(depdir)/%.d : %.$(1) | $$$$(@D)/
+define _recipe
+$(depdir)/%.d : %.$(1) | $$$$(@D)/.
 ifndef WINDOWSHELL
 ifdef Echo_name
 	@printf '%-20.20s\r' $$<
@@ -383,8 +401,8 @@ $(eval $(call _recipe,s,$(asflags)))
 # 1: target file suffix
 # 2: source file suffix
 # 3: compile command
-define _recipe =
-$(objdir)/%.$(1) : %.$(2) | $$$$(@D)/
+define _recipe
+$(objdir)/%.$(1) : %.$(2) | $$$$(@D)/.
 	$(call Echo_name,$$<)
 	$(.)$(3)
 endef
@@ -392,6 +410,54 @@ endef
 $(eval $(call _recipe,o,c,$(cc) -c -o $$@ $$<))
 $(eval $(call _recipe,o,s,$(cc) $(asflags) -c -o $$@ $$<))
 $(eval $(call _recipe,res,rc,$(windres) -i $$< -o $$@))
+
+# The SDL GPU renderer's Vulkan and Metal shaders are compiled during the
+# build, unless PRECOMPILED_SHADERS=1, or else precompiled/spirv.c and
+# precompiled/msl.c are used. The generator runs on the building machine, so
+# it is built with HOSTCC and the HOST_PKG_CONFIG's shaderc and SPIRV-Cross.
+ifndef PRECOMPILED_SHADERS
+ifndef NOHW
+ifndef NOSDLGPU
+ifdef PREFIX
+HOSTCC?=cc
+else
+HOSTCC?=$(CC)
+endif
+HOST_PKG_CONFIG?=pkg-config
+ifeq (,$(shell $(HOST_PKG_CONFIG) --exists shaderc $(call Spirv_cross_pc,$(HOST_PKG_CONFIG)) && echo 1))
+ifndef MAKE_RESTARTS
+$(info shaderc and SPIRV-Cross were not both found: using the precompiled SDL GPU shaders.)
+endif
+else
+sdlgpu_shaders_dir:=$(makedir)/sdlgpu-shaders
+sdlgpu_shaders_gen:=$(sdlgpu_shaders_dir)/gen$(if $(WINDOWSHELL),.exe)
+
+$(sdlgpu_shaders_gen) : ../tools/sdlgpu-shaders/gen.c hardware/r_sdlgpu/gpu_glsl.c \
+		hardware/r_sdlgpu/gpu_glsl.h hardware/hw_shaders.h | $$(@D)/.
+	$(call Echo_name,$@)
+	$(.)$(HOSTCC) -O1 -DHAVE_SHADERC -DHAVE_SPIRV_CROSS \
+		$(shell $(HOST_PKG_CONFIG) --cflags shaderc) $(call Spirv_cross_cflags,$(HOST_PKG_CONFIG)) \
+		-o $@ ../tools/sdlgpu-shaders/gen.c hardware/r_sdlgpu/gpu_glsl.c \
+		$(shell $(HOST_PKG_CONFIG) --libs shaderc) \
+		$(call Spirv_cross_libs,$(HOST_PKG_CONFIG),$(if $(filter Darwin,$(shell uname -s)),-lc++,-lstdc++))
+
+# only the formats the game is built with, but DXIL, which needs DXC
+sdlgpu_generated:=$(filter-out dxil,$(sdlgpu_formats))
+
+$(addprefix $(sdlgpu_shaders_dir)/,$(addsuffix .c,$(sdlgpu_generated))) : \
+		$(sdlgpu_shaders_dir)/%.c : $(sdlgpu_shaders_gen)
+	$(call Echo_name,$@)
+	$(.)$(sdlgpu_shaders_gen) --$* $@
+
+# -I for their #include "../gpu_glsl.h"
+$(addprefix $(objdir)/hardware/r_sdlgpu/precompiled/,$(addsuffix .o,$(sdlgpu_generated))) : \
+		$(objdir)/hardware/r_sdlgpu/precompiled/%.o : $(sdlgpu_shaders_dir)/%.c | $$(@D)/.
+	$(call Echo_name,$<)
+	$(.)$(cc) -Ihardware/r_sdlgpu/precompiled -c -o $@ $<
+endif
+endif
+endif
+endif
 
 _rm=$(.)$(rmrf) $(call Windows_path,$(1))
 

@@ -1,14 +1,14 @@
 # SRB2 Core
 
 if(${CMAKE_SYSTEM} MATCHES "Android")
-	add_library(SRB2SDL2 SHARED)
+	add_library(SRB2 SHARED)
 else()
-	add_executable(SRB2SDL2 MACOSX_BUNDLE WIN32)
+	add_executable(SRB2 MACOSX_BUNDLE WIN32)
 endif()
 
 # Core sources
 target_sourcefile(c)
-target_sources(SRB2SDL2 PRIVATE comptime.c md5.c config.h.in)
+target_sources(SRB2 PRIVATE comptime.c md5.c config.h.in)
 
 ### Configuration
 set(SRB2_CONFIG_EXTERNAL_ASSETS OFF CACHE BOOL
@@ -24,7 +24,17 @@ set(SRB2_CONFIG_HAVE_OPENMPT ON CACHE BOOL
 set(SRB2_CONFIG_HAVE_THREADS ON CACHE BOOL
 	"Enable multithreading support.")
 set(SRB2_CONFIG_HWRENDER ON CACHE BOOL
-	"Enable hardware rendering through OpenGL.")
+	"Enable hardware rendering (OpenGL and SDL GPU).")
+set(SRB2_CONFIG_OPENGL ON CACHE BOOL
+	"Enable the OpenGL renderer. Needs hardware rendering.")
+set(SRB2_CONFIG_SDLGPU ON CACHE BOOL
+	"Enable the SDL GPU renderer (Vulkan, Direct3D 12, Metal). Needs hardware rendering.")
+set(SRB2_CONFIG_HAVE_SHADERC ON CACHE BOOL
+	"Use shaderc if found, so that the SDL GPU renderer can use the GLSL shaders of addons. The game's own shaders don't need it.")
+set(SRB2_CONFIG_HAVE_SPIRV_CROSS ON CACHE BOOL
+	"Use SPIRV-Cross if found, so that the SDL GPU renderer can use the shaders of addons with Metal. The game's own shaders don't need it.")
+set(SRB2_CONFIG_SDLGPU_PRECOMPILED_SHADERS OFF CACHE BOOL
+	"Use the SDL GPU renderer's precompiled Vulkan and Metal shaders. Otherwise they are compiled during the build, with shaderc and SPIRV-Cross, and the precompiled ones are only used without them or when cross compiling. Direct3D 12's are always precompiled.")
 set(SRB2_CONFIG_STATIC_OPENGL OFF CACHE BOOL
 	"Use statically linked OpenGL. NOT RECOMMENDED.")
 set(SRB2_CONFIG_DEDICATED OFF CACHE BOOL
@@ -44,27 +54,43 @@ if(${SRB2_CONFIG_DEDICATED})
 	set(SRB2_CONFIG_HWRENDER NO)
 endif()
 
+# The web has no desktop OpenGL either: it only gets the SDL GPU renderer, with WebGPU.
+# No shaders can be compiled there, so only the precompiled WGSL ones are used.
 if(${CMAKE_SYSTEM} MATCHES "Emscripten")
-	set(SRB2_CONFIG_HWRENDER OFF)
+	set(SRB2_CONFIG_HWRENDER ON)
+	set(SRB2_CONFIG_SDLGPU ON)
+	set(SRB2_CONFIG_OPENGL OFF)
+	set(SRB2_CONFIG_HAVE_SHADERC OFF)
+	set(SRB2_CONFIG_HAVE_SPIRV_CROSS OFF)
 	set(SRB2_CONFIG_EXECINFO OFF)
 endif()
 
 ### use internal libraries?
 if(${CMAKE_SYSTEM} MATCHES "Windows" OR ${CMAKE_SYSTEM} MATCHES "Android" OR ${CMAKE_SYSTEM} MATCHES "iOS") ### set on Windows, Android, and iOS only
 	set(SRB2_CONFIG_USE_INTERNAL_LIBRARIES OFF CACHE BOOL
-		"Use SRB2's internal copies of required dependencies (SDL2, PNG, zlib, GME, OpenMPT).")
+		"Use SRB2's internal copies of required dependencies (SDL3, PNG, zlib, GME, OpenMPT).")
 endif()
 
+# Android and iOS have no desktop OpenGL: they only get the SDL GPU renderer (Vulkan on Android, Metal on iOS).
+# shaderc and SPIRV-Cross are left out, since pkg-config would find the ones of the computer building the game.
 if(${CMAKE_SYSTEM} MATCHES "Android")
 	set(SRB2_CONFIG_USE_INTERNAL_LIBRARIES ON)
-	set(SRB2_CONFIG_HWRENDER OFF)
+	set(SRB2_CONFIG_HWRENDER ON)
+	set(SRB2_CONFIG_SDLGPU ON)
+	set(SRB2_CONFIG_OPENGL OFF)
+	set(SRB2_CONFIG_HAVE_SHADERC OFF)
+	set(SRB2_CONFIG_HAVE_SPIRV_CROSS OFF)
 	set(SRB2_CONFIG_LTO OFF)
 	set(SRB2_CONFIG_NATIVESCREENRES ON)
 endif()
 
 if(${CMAKE_SYSTEM} MATCHES "iOS")
 	set(SRB2_CONFIG_USE_INTERNAL_LIBRARIES ON)
-	set(SRB2_CONFIG_HWRENDER OFF)
+	set(SRB2_CONFIG_HWRENDER ON)
+	set(SRB2_CONFIG_SDLGPU ON)
+	set(SRB2_CONFIG_OPENGL OFF)
+	set(SRB2_CONFIG_HAVE_SHADERC OFF)
+	set(SRB2_CONFIG_HAVE_SPIRV_CROSS OFF)
 	set(SRB2_CONFIG_NATIVESCREENRES ON)
 endif()
 
@@ -96,7 +122,7 @@ if(${SRB2_CONFIG_HAVE_GME})
 	endif()
 	if(${GME_FOUND})
 		set(SRB2_HAVE_GME ON)
-		target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_GME)
+		target_compile_definitions(SRB2 PRIVATE -DHAVE_GME)
 	else()
 		message(WARNING "You have specified that GME is available but it was not found.")
 	endif()
@@ -128,7 +154,7 @@ if(${SRB2_CONFIG_HAVE_OPENMPT})
 	endif()
 	if(${OPENMPT_FOUND})
 		set(SRB2_HAVE_OPENMPT ON)
-		target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_OPENMPT)
+		target_compile_definitions(SRB2 PRIVATE -DHAVE_OPENMPT)
 	else()
 		message(WARNING "You have specified that OpenMPT is available but it was not found.")
 	endif()
@@ -136,8 +162,8 @@ endif()
 
 if(${SRB2_CONFIG_HAVE_THREADS})
 	set(SRB2_HAVE_THREADS ON)
-	target_sources(SRB2SDL2 PRIVATE i_threads.c)
-	target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_THREADS)
+	target_sources(SRB2 PRIVATE i_threads.c)
+	target_compile_definitions(SRB2 PRIVATE -DHAVE_THREADS)
 endif()
 
 if(${SRB2_CONFIG_HAVE_ZLIB})
@@ -163,7 +189,7 @@ if(${SRB2_CONFIG_HAVE_ZLIB})
 	endif()
 	if(${ZLIB_FOUND})
 		set(SRB2_HAVE_ZLIB ON)
-		target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_ZLIB)
+		target_compile_definitions(SRB2 PRIVATE -DHAVE_ZLIB)
 	else()
 		message(WARNING "You have specified that ZLIB is available but it was not found. SRB2 may not compile correctly.")
 	endif()
@@ -193,9 +219,9 @@ if(${SRB2_CONFIG_HAVE_PNG} AND ${SRB2_CONFIG_HAVE_ZLIB})
 		endif()
 		if(${PNG_FOUND})
 			set(SRB2_HAVE_PNG ON)
-			target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_PNG)
-			target_compile_definitions(SRB2SDL2 PRIVATE -D_LARGEFILE64_SOURCE)
-			target_sources(SRB2SDL2 PRIVATE apng.c)
+			target_compile_definitions(SRB2 PRIVATE -DHAVE_PNG)
+			target_compile_definitions(SRB2 PRIVATE -D_LARGEFILE64_SOURCE)
+			target_sources(SRB2 PRIVATE apng.c)
 		else()
 			message(WARNING "You have specified that PNG is available but it was not found. SRB2 may not compile correctly.")
 		endif()
@@ -218,22 +244,154 @@ if(${SRB2_CONFIG_HAVE_CURL})
 	endif()
 	if(${CURL_FOUND})
 		set(SRB2_HAVE_CURL ON)
-		target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_CURL)
+		target_compile_definitions(SRB2 PRIVATE -DHAVE_CURL)
 	else()
 		message(WARNING "You have specified that CURL is available but it was not found. SRB2 may not compile correctly.")
 	endif()
 endif()
 
-if(${SRB2_CONFIG_HWRENDER})
-	target_compile_definitions(SRB2SDL2 PRIVATE -DHWRENDER)
-	add_subdirectory(hardware)
+if(${SRB2_CONFIG_HWRENDER} AND NOT ${SRB2_CONFIG_OPENGL} AND NOT ${SRB2_CONFIG_SDLGPU})
+	message(WARNING "Hardware rendering is enabled, but neither OpenGL nor SDL GPU is. Not setting HWRENDER.")
+	set(SRB2_CONFIG_HWRENDER OFF)
 endif()
 
-if(${SRB2_CONFIG_HWRENDER} AND ${SRB2_CONFIG_STATIC_OPENGL})
+if(${SRB2_CONFIG_HWRENDER})
+	target_compile_definitions(SRB2 PRIVATE -DHWRENDER)
+	add_subdirectory(hardware)
+	if(${SRB2_CONFIG_OPENGL})
+		target_compile_definitions(SRB2 PRIVATE -DHWRENDER_OPENGL)
+		target_sources(SRB2 PRIVATE hardware/r_opengl/r_opengl.c)
+	endif()
+	if(${SRB2_CONFIG_SDLGPU})
+		target_compile_definitions(SRB2 PRIVATE -DHWRENDER_SDLGPU)
+		target_sources(SRB2 PRIVATE
+			hardware/r_sdlgpu/r_sdlgpu.c
+			hardware/r_sdlgpu/gpu_glsl.c)
+		find_package(PkgConfig)
+
+		# SPIRV-Cross's C API: the shared library, or else the static one (like Homebrew's),
+		# whose .pc leaves out the other SPIRV-Cross libraries and the C++ runtime it needs
+		macro(srb2_find_spirv_cross)
+			if(PKG_CONFIG_FOUND)
+				pkg_check_modules(SPIRV_CROSS spirv-cross-c-shared)
+				if(NOT SPIRV_CROSS_FOUND)
+					pkg_check_modules(SPIRV_CROSS spirv-cross-c)
+					if(SPIRV_CROSS_FOUND)
+						foreach(lib msl hlsl cpp reflect glsl core)
+							find_library(SRB2_SPIRV_CROSS_${lib} spirv-cross-${lib} HINTS ${SPIRV_CROSS_LIBRARY_DIRS} NO_DEFAULT_PATH)
+							if(SRB2_SPIRV_CROSS_${lib})
+								list(APPEND SPIRV_CROSS_LINK_LIBRARIES ${SRB2_SPIRV_CROSS_${lib}})
+							endif()
+						endforeach()
+						if(APPLE)
+							list(APPEND SPIRV_CROSS_LINK_LIBRARIES c++)
+						else()
+							list(APPEND SPIRV_CROSS_LINK_LIBRARIES stdc++)
+						endif()
+					endif()
+				endif()
+			endif()
+		endmacro()
+
+		# Only the shader formats of the platform's graphics APIs are built in
+		if(EMSCRIPTEN)
+			set(SRB2_SDLGPU_FORMATS wgsl) # WebGPU
+		elseif(APPLE)
+			set(SRB2_SDLGPU_FORMATS msl) # Metal
+		elseif(WIN32)
+			set(SRB2_SDLGPU_FORMATS spirv dxil) # Vulkan, Direct3D 12
+		else()
+			set(SRB2_SDLGPU_FORMATS spirv) # Vulkan
+		endif()
+
+		# The game's Vulkan and Metal shaders: compiled now, or else the precompiled ones
+		set(SRB2_SDLGPU_SHADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/hardware/r_sdlgpu/precompiled")
+		if(NOT ${SRB2_CONFIG_SDLGPU_PRECOMPILED_SHADERS})
+			if(CMAKE_CROSSCOMPILING)
+				message(STATUS "The SDL GPU shaders can't be compiled when cross compiling: using the precompiled ones.")
+			else()
+				if(PKG_CONFIG_FOUND)
+					pkg_check_modules(SHADERC shaderc)
+				endif()
+				srb2_find_spirv_cross()
+				if(SHADERC_FOUND AND SPIRV_CROSS_FOUND)
+					add_executable(srb2-sdlgpu-shaders
+						"${CMAKE_SOURCE_DIR}/tools/sdlgpu-shaders/gen.c"
+						hardware/r_sdlgpu/gpu_glsl.c)
+					target_compile_definitions(srb2-sdlgpu-shaders PRIVATE -DHAVE_SHADERC -DHAVE_SPIRV_CROSS)
+					# not in bin/, next to the game
+					set_target_properties(srb2-sdlgpu-shaders PROPERTIES
+						RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sdlgpu-shaders")
+					target_include_directories(srb2-sdlgpu-shaders PRIVATE ${SHADERC_INCLUDE_DIRS} ${SPIRV_CROSS_INCLUDE_DIRS})
+					# full paths, so that the tool finds them when it runs, wherever they are
+					target_link_libraries(srb2-sdlgpu-shaders PRIVATE ${SHADERC_LINK_LIBRARIES} ${SPIRV_CROSS_LINK_LIBRARIES})
+
+					# only the formats the game is built with, but DXIL and WGSL, which need DXC and naga
+					set(SRB2_SDLGPU_SHADERS_DIR "${CMAKE_CURRENT_BINARY_DIR}/sdlgpu-shaders")
+					set(SRB2_SDLGPU_GENERATED)
+					set(SRB2_SDLGPU_GEN_ARGS)
+					foreach(format IN LISTS SRB2_SDLGPU_FORMATS)
+						if(NOT format STREQUAL "dxil" AND NOT format STREQUAL "wgsl")
+							list(APPEND SRB2_SDLGPU_GENERATED "${SRB2_SDLGPU_SHADERS_DIR}/${format}.c")
+							list(APPEND SRB2_SDLGPU_GEN_ARGS --${format} "${SRB2_SDLGPU_SHADERS_DIR}/${format}.c")
+						endif()
+					endforeach()
+					add_custom_command(
+						OUTPUT ${SRB2_SDLGPU_GENERATED}
+						COMMAND ${CMAKE_COMMAND} -E make_directory "${SRB2_SDLGPU_SHADERS_DIR}"
+						COMMAND srb2-sdlgpu-shaders ${SRB2_SDLGPU_GEN_ARGS}
+						DEPENDS srb2-sdlgpu-shaders
+						COMMENT "Compiling the SDL GPU shaders"
+						VERBATIM)
+					# for their #include "../gpu_glsl.h"
+					set_source_files_properties(${SRB2_SDLGPU_GENERATED} PROPERTIES
+						GENERATED TRUE
+						INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/hardware/r_sdlgpu/precompiled")
+				else()
+					message(STATUS "shaderc and SPIRV-Cross were not both found: using the precompiled SDL GPU shaders.")
+				endif()
+			endif()
+		endif()
+		foreach(format IN LISTS SRB2_SDLGPU_FORMATS)
+			string(TOUPPER ${format} FORMAT)
+			target_compile_definitions(SRB2 PRIVATE -DSDLGPU_${FORMAT})
+			if(format STREQUAL "dxil" OR format STREQUAL "wgsl") # always precompiled
+				target_sources(SRB2 PRIVATE hardware/r_sdlgpu/precompiled/${format}.c)
+			else()
+				target_sources(SRB2 PRIVATE "${SRB2_SDLGPU_SHADERS_DIR}/${format}.c")
+			endif()
+		endforeach()
+		if(${SRB2_CONFIG_HAVE_SHADERC})
+			if(PKG_CONFIG_FOUND)
+				pkg_check_modules(SHADERC shaderc)
+			endif()
+			if(SHADERC_FOUND)
+				target_compile_definitions(SRB2 PRIVATE -DHAVE_SHADERC)
+				target_include_directories(SRB2 PRIVATE ${SHADERC_INCLUDE_DIRS})
+				target_link_directories(SRB2 PRIVATE ${SHADERC_LIBRARY_DIRS})
+				target_link_libraries(SRB2 PRIVATE ${SHADERC_LIBRARIES})
+			else()
+				message(STATUS "shaderc was not found: the SDL GPU renderer won't be able to use the GLSL shaders of addons.")
+			endif()
+		endif()
+		if(${SRB2_CONFIG_HAVE_SPIRV_CROSS})
+			srb2_find_spirv_cross()
+			if(SPIRV_CROSS_FOUND)
+				target_compile_definitions(SRB2 PRIVATE -DHAVE_SPIRV_CROSS)
+				target_include_directories(SRB2 PRIVATE ${SPIRV_CROSS_INCLUDE_DIRS})
+				target_link_libraries(SRB2 PRIVATE ${SPIRV_CROSS_LINK_LIBRARIES})
+			else()
+				message(STATUS "SPIRV-Cross was not found: the SDL GPU renderer won't be able to use the shaders of addons with Metal.")
+			endif()
+		endif()
+	endif()
+endif()
+
+if(${SRB2_CONFIG_HWRENDER} AND ${SRB2_CONFIG_OPENGL} AND ${SRB2_CONFIG_STATIC_OPENGL})
 	find_package(OpenGL)
 	if(${OPENGL_FOUND})
-		target_compile_definitions(SRB2SDL2 PRIVATE -DHWRENDER)
-		target_compile_definitions(SRB2SDL2 PRIVATE -DSTATIC_OPENGL)
+		target_compile_definitions(SRB2 PRIVATE -DHWRENDER)
+		target_compile_definitions(SRB2 PRIVATE -DSTATIC_OPENGL)
 	else()
 		message(WARNING "You have specified static opengl but opengl was not found. Not setting HWRENDER.")
 	endif()
@@ -241,21 +399,21 @@ endif()
 
 if(${SRB2_CONFIG_EXECINFO})
 else()
-	target_compile_definitions(SRB2SDL2 PRIVATE -DNOEXECINFO)
+	target_compile_definitions(SRB2 PRIVATE -DNOEXECINFO)
 	message(STATUS "You have disabled stack trace dump support")
 endif()
 
 if(SRB2_CONFIG_LTO AND NOT SRB2_CONFIG_DEBUGMODE)
-	set_property(TARGET SRB2SDL2 PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+	set_property(TARGET SRB2 PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
 
 if(${SRB2_CONFIG_NATIVESCREENRES})
-	target_compile_definitions(SRB2SDL2 PRIVATE -DNATIVESCREENRES)
+	target_compile_definitions(SRB2 PRIVATE -DNATIVESCREENRES)
 endif()
 
 if(${CMAKE_SYSTEM} MATCHES "iOS")
 	# since C++ libraries are statically linked
-	set_property(TARGET SRB2SDL2 PROPERTY LINKER_LANGUAGE CXX)
+	set_property(TARGET SRB2 PROPERTY LINKER_LANGUAGE CXX)
 endif()
 
 # Targets
@@ -270,21 +428,27 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT ${CMAKE_SYSTEM} MATCHES "Emscr
 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-absolute-value")
 endif()
 
-target_compile_definitions(SRB2SDL2 PRIVATE -DCMAKECONFIG)
+# Apple's clang still defaults to -fcommon, and ld aligns large common symbols past the
+# 16 KB page ("reducing alignment of section __DATA,__common")
+if(APPLE)
+	target_compile_options(SRB2 PRIVATE -fno-common)
+endif()
+
+target_compile_definitions(SRB2 PRIVATE -DCMAKECONFIG)
 
 if(${SRB2_CONFIG_DEBUGMODE})
-	target_compile_definitions(SRB2SDL2 PRIVATE -D_DEBUG -DPARANOIA -DRANGECHECK)
+	target_compile_definitions(SRB2 PRIVATE -D_DEBUG -DPARANOIA -DRANGECHECK)
 else()
-	target_compile_definitions(SRB2SDL2 PRIVATE -DNDEBUG)
+	target_compile_definitions(SRB2 PRIVATE -DNDEBUG)
 endif()
 
 if(${CMAKE_SYSTEM} MATCHES "Android")
 	# Support 16 KB page sizes on Android
-	target_link_options(SRB2SDL2 PRIVATE
+	target_link_options(SRB2 PRIVATE
 		"-Wl,-z,max-page-size=16384"
 		"-Wl,-z,common-page-size=16384"
 	)
-	target_compile_definitions(SRB2SDL2 PRIVATE -DNOMUMBLE -DSTDC_HEADERS)
+	target_compile_definitions(SRB2 PRIVATE -DNOMUMBLE -DSTDC_HEADERS)
 endif()
 
 #add_library(SRB2Core STATIC
@@ -304,22 +468,59 @@ else()
 	add_subdirectory(sdl)
 endif()
 
+if(${CMAKE_SYSTEM} MATCHES Darwin AND NOT ${SRB2_CONFIG_DEDICATED})
+	if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+		set(SRB2_MACOS_ICON_DEPLOYMENT_TARGET "11.0")
+	else()
+		set(SRB2_MACOS_ICON_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+	endif()
+	# srb2.icon needs actool from Xcode 26+, older versions skip it without failing;
+	# otherwise, bundle the classic Srb2mac.icns instead
+	set_target_properties(SRB2 PROPERTIES MACOSX_BUNDLE_ICON_FILE Srb2mac.icns)
+	execute_process(COMMAND xcrun --find actool
+		RESULT_VARIABLE SRB2_ACTOOL_RESULT
+		OUTPUT_QUIET ERROR_QUIET
+	)
+	execute_process(COMMAND xcodebuild -version
+		OUTPUT_VARIABLE SRB2_XCODE_VERSION
+		ERROR_QUIET
+	)
+	string(REGEX REPLACE "^Xcode ([0-9.]+).*" "\\1" SRB2_XCODE_VERSION "${SRB2_XCODE_VERSION}")
+	if(SRB2_ACTOOL_RESULT EQUAL 0 AND SRB2_XCODE_VERSION VERSION_GREATER_EQUAL 26)
+		add_custom_command(TARGET SRB2 POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:SRB2>/Resources"
+			COMMAND xcrun actool --compile "$<TARGET_BUNDLE_CONTENT_DIR:SRB2>/Resources"
+				--platform macosx
+				--minimum-deployment-target "${SRB2_MACOS_ICON_DEPLOYMENT_TARGET}"
+				--app-icon srb2
+				--output-partial-info-plist /dev/null
+				> /dev/null
+				"${CMAKE_CURRENT_SOURCE_DIR}/sdl/srb2.icon"
+			VERBATIM
+		)
+	else()
+		message(STATUS "actool from Xcode 26+ not found, using sdl/macosx/Srb2mac.icns")
+		set_source_files_properties(sdl/macosx/Srb2mac.icns PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+		target_sources(SRB2 PRIVATE sdl/macosx/Srb2mac.icns)
+	endif()
+endif()
+
 if(${CMAKE_SYSTEM} MATCHES Emscripten)
 	# Apperantly I should of checked if they had their own web version.
 	# Welp, I still kinda like my launcher anyways since it's fancy.
 	## add_subdirectory(web)
 
-	target_link_options(SRB2SDL2 PRIVATE
-	--use-port=sdl2
-	--use-port=sdl2_mixer
+	# SDL3 and SDL3_mixer are linked from libs/SDL3 and libs/SDL3_mixer (see src/sdl/CMakeLists.txt).
+	# That SDL3 has SDL GPU's WebGPU backend, on the emdawnwebgpu port; it needs ASYNCIFY.
+	# That SDL3_mixer decodes Ogg Vorbis with libvorbisfile, which comes from the vorbis (and ogg) port.
+	target_link_options(SRB2 PRIVATE
+	--use-port=emdawnwebgpu
+	--use-port=vorbis
 	--use-port=zlib
 	--use-port=libpng
-	"-s USE_SDL=2"
     "-lidbfs.js"
     "-s EXPORTED_RUNTIME_METHODS=['callMain','FS','ccall','cwrap','IDBFS','HEAPU8','wasmMemory']"
     "-s EXPORTED_FUNCTIONS=['_main','_free','_malloc']"
-	"-s USE_SDL_MIXER=2"
-	"-s SDL2_MIXER_FORMATS=['ogg','wav']"
 
     # 1. FIX THE CRASH: Increase Stack Size
     # The default is 64KB. We need at least 5MB for SRB2's level loader.
@@ -331,9 +532,9 @@ if(${CMAKE_SYSTEM} MATCHES Emscripten)
     "--js-library=${CMAKE_SOURCE_DIR}/src/sdl/i_net_web.js"
 	"--js-library=${CMAKE_SOURCE_DIR}/src/sdl/emscripten_serverinfo.js"
 )
-target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_SDL -DSOUND=2 -DHAVE_MIXER -DSOUND=SOUND_MIXER)
-target_compile_definitions(SRB2SDL2 PRIVATE -DDIRECTFULLSCREEN -DHAVE_SDL -DHAVE_PNG)
-target_compile_options(SRB2SDL2 PRIVATE --use-port=sdl2 --use-port=sdl2_mixer --use-port=zlib --use-port=libpng)
+target_compile_definitions(SRB2 PRIVATE -DHAVE_SDL -DSOUND=2 -DHAVE_MIXER -DSOUND=SOUND_MIXER)
+target_compile_definitions(SRB2 PRIVATE -DDIRECTFULLSCREEN -DHAVE_SDL -DHAVE_PNG)
+target_compile_options(SRB2 PRIVATE --use-port=zlib --use-port=libpng)
 endif()
 
 if(${CMAKE_SYSTEM} MATCHES "Windows")
@@ -344,7 +545,7 @@ if(${CMAKE_SYSTEM} MATCHES "Android")
 	add_subdirectory(android-jni)
 endif()
 
-if(NOT ${SRB2_SDL2_AVAILABLE} AND NOT ${SRB2_WIN32_AVAILABLE})
+if(NOT ${SRB2_SDL_AVAILABLE} AND NOT ${SRB2_WIN32_AVAILABLE})
 	message(FATAL_ERROR "There are no targets available to build an SRB2 executable. :(")
 endif()
 
@@ -356,10 +557,10 @@ if((CMAKE_COMPILER_IS_GNUCC) AND NOT ("${CMAKE_SYSTEM_NAME}" MATCHES Darwin))
 			set(OBJCOPY_ONLY_KEEP_DEBUG "--only-keep-debug")
 		endif()
 		message(STATUS "Will make separate debug symbols in *.debug")
-		add_custom_command(TARGET SRB2SDL2 POST_BUILD
-			COMMAND ${OBJCOPY} ${OBJCOPY_ONLY_KEEP_DEBUG} $<TARGET_FILE:SRB2SDL2> $<TARGET_FILE:SRB2SDL2>.debug
-			COMMAND ${OBJCOPY} --strip-debug $<TARGET_FILE:SRB2SDL2>
-			COMMAND ${OBJCOPY} --add-gnu-debuglink=$<TARGET_FILE:SRB2SDL2>.debug $<TARGET_FILE:SRB2SDL2>
+		add_custom_command(TARGET SRB2 POST_BUILD
+			COMMAND ${OBJCOPY} ${OBJCOPY_ONLY_KEEP_DEBUG} $<TARGET_FILE:SRB2> $<TARGET_FILE:SRB2>.debug
+			COMMAND ${OBJCOPY} --strip-debug $<TARGET_FILE:SRB2>
+			COMMAND ${OBJCOPY} --add-gnu-debuglink=$<TARGET_FILE:SRB2>.debug $<TARGET_FILE:SRB2>
 		)
 	endif()
 endif()

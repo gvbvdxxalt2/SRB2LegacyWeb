@@ -25,14 +25,14 @@
 
 #ifdef HAVE_SDL
 #define _MATH_DEFINES_DEFINED
-#include "SDL.h"
+#include <SDL3/SDL.h>
 
 #ifdef HAVE_TTF
 #include "i_ttf.h"
 #endif
 
 #ifdef HAVE_IMAGE
-#include "SDL_image.h"
+#include <SDL3_image/SDL_image.h>
 #elif (!defined(__APPLE__))
 #define LOAD_XPM //I want XPM!
 #include "IMG_xpm.c" //Alam: I don't want to add SDL_Image.dll/so
@@ -45,10 +45,6 @@
 
 #include "../doomdef.h"
 
-#ifdef _WIN32
-#include "SDL_syswm.h"
-#endif
-
 #include "../doomstat.h"
 #include "../i_system.h"
 #include "../v_video.h"
@@ -56,7 +52,7 @@
 #include "../m_menu.h"
 #include "../d_main.h"
 #include "../s_sound.h"
-#include "../i_joy.h"
+#include "../i_gamepad.h"
 #include "../st_stuff.h"
 #include "../hu_stuff.h"
 #include "../g_game.h"
@@ -72,6 +68,7 @@
 // For dynamic referencing of HW rendering functions
 #include "hwsym_sdl.h"
 #include "ogl_sdl.h"
+#include "hwbackend_sdl.h"
 #endif
 
 #ifdef EMSCRIPTEN
@@ -98,6 +95,9 @@ boolean highcolor = false;
 
 static void Impl_SetVsync(void);
 
+// Whether the game wants text input events; see I_SetTextInputMode
+static bool textinputmode = false;
+
 // synchronize page flipping with screen refresh
 consvar_t cv_vidwait = CVAR_INIT ("vid_wait", "Off", "Synchronize framerate with refresh rate, eliminating screen tearing", CV_SAVE|CV_CALL|CV_NOINIT, CV_OnOff, Impl_SetVsync);
 static consvar_t cv_stretch = CVAR_INIT ("stretch", "Off", NULL, CV_SAVE|CV_NOSHOWHELP, CV_OnOff, NULL);
@@ -107,9 +107,9 @@ UINT8 graphics_started = 0; // Is used in console.c and screen.c
 
 // To disable fullscreen at startup; is set in VID_PrepareModeList
 boolean allow_fullscreen = false;
-static SDL_bool disable_fullscreen = SDL_FALSE;
+static bool disable_fullscreen = false;
 #define USE_FULLSCREEN (disable_fullscreen||!allow_fullscreen)? 0: (cv_fullscreen.value == 1)
-static SDL_bool disable_mouse = SDL_FALSE;
+static bool disable_mouse = false;
 #define USE_MOUSEINPUT (!disable_mouse && cv_usemouse.value && havefocus)
 #define IGNORE_MOUSE(condition) (!cv_alwaysgrabmouse.value && ((menuactive && !M_MouseNeeded()) || paused || con_destlines || chat_on || condition))
 #define IGNORE_MOUSE_BUTTONS IGNORE_MOUSE(0)
@@ -121,7 +121,7 @@ static SDL_bool disable_mouse = SDL_FALSE;
 static      INT32          firstEntry = 0;
 
 // Total mouse motion X/Y offsets
-static      INT32        mousemovex = 0, mousemovey = 0;
+static      float        mousemovex = 0.0f, mousemovey = 0.0f;
 
 // SDL vars
 static      SDL_Surface *vidSurface = NULL;
@@ -129,19 +129,19 @@ static      SDL_Surface *icoSurface = NULL;
 static      UINT32       localPalette[256];
 Uint16      realwidth = BASEVIDWIDTH;
 Uint16      realheight = BASEVIDHEIGHT;
-static       SDL_bool    mousegrabok = SDL_TRUE;
-static       SDL_bool    wrapmouseok = SDL_FALSE;
-#define HalfWarpMouse(x,y) if (wrapmouseok) SDL_WarpMouseInWindow(window, (Uint16)(x/2),(Uint16)(y/2))
-static       SDL_bool    videoblitok = SDL_FALSE;
-static       SDL_bool    exposevideo = SDL_FALSE;
-static       SDL_bool    usesdl2soft = SDL_FALSE;
-static       SDL_bool    borderlesswindow = SDL_FALSE;
+static       bool    mousegrabok = true;
+static       bool    wrapmouseok = false;
+#define HalfWarpMouse(x,y) if (wrapmouseok) SDL_WarpMouseInWindow(window, (float)(x/2),(float)(y/2))
+static       bool    videoblitok = false;
+static       bool    exposevideo = false;
+static       bool    usesoftrenderer = false;
+static       bool    borderlesswindow = false;
 
-// SDL2 vars
+// SDL window/renderer vars
 SDL_Window   *window;
 SDL_Renderer *renderer;
 static SDL_Texture  *texture;
-static SDL_bool      havefocus = SDL_TRUE;
+static bool      havefocus = true;
 static const char *fallback_resolution_name = "Fallback";
 
 // windowed video modes from which to choose from.
@@ -169,19 +169,14 @@ static INT32 windowedModes[MAXWINMODES][2] =
 
 
 static void Impl_VideoSetupBuffer(void);
-static SDL_bool Impl_CreateWindow(SDL_bool fullscreen);
+static bool Impl_CreateWindow(bool fullscreen);
 //static void Impl_SetWindowName(const char *title);
 static void Impl_SetWindowIcon(void);
 
-static void SDLSetMode(INT32 width, INT32 height, SDL_bool fullscreen, SDL_bool reposition)
+static void SDLSetMode(INT32 width, INT32 height, bool fullscreen, bool reposition)
 {
-	static SDL_bool wasfullscreen = SDL_FALSE;
-	Uint32 rmask;
-	Uint32 gmask;
-	Uint32 bmask;
-	Uint32 amask;
-	int bpp;
-	int sw_texture_format = SDL_PIXELFORMAT_ABGR8888;
+	static bool wasfullscreen = false;
+	const SDL_PixelFormat sw_texture_format = SDL_PIXELFORMAT_ABGR8888;
 
 	realwidth = vid.width;
 	realheight = vid.height;
@@ -190,25 +185,26 @@ static void SDLSetMode(INT32 width, INT32 height, SDL_bool fullscreen, SDL_bool 
 	{
 		if (fullscreen)
 		{
-			wasfullscreen = SDL_TRUE;
-			//SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+			wasfullscreen = true;
+			//SDL_SetWindowFullscreen(window, true);
 			I_SetBorderlessWindow();
 		}
 		else // windowed mode
 		{
 			if (wasfullscreen)
 			{
-				wasfullscreen = SDL_FALSE;
-				//SDL_SetWindowFullscreen(window, 0);
+				wasfullscreen = false;
+				//SDL_SetWindowFullscreen(window, false);
 				I_SetBorderlessWindow();
 			}
 			// Reposition window only in windowed mode
 			//SDL_SetWindowSize(window, width, height);
 			if (reposition)
 			{
-				/*SDL_SetWindowPosition(window,
-					SDL_WINDOWPOS_CENTERED_DISPLAY(SDL_GetWindowDisplayIndex(window)),
-					SDL_WINDOWPOS_CENTERED_DISPLAY(SDL_GetWindowDisplayIndex(window))
+				/*SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+				SDL_SetWindowPosition(window,
+					SDL_WINDOWPOS_CENTERED_DISPLAY(display),
+					SDL_WINDOWPOS_CENTERED_DISPLAY(display)
 				);*/
 			}
 		}
@@ -221,22 +217,29 @@ static void SDLSetMode(INT32 width, INT32 height, SDL_bool fullscreen, SDL_bool 
 		//SDL_SetWindowSize(window, width, height);
 		if (fullscreen)
 		{
-			//SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+			//SDL_SetWindowFullscreen(window, true);
 			I_SetBorderlessWindow();
 		}
 	}
 
+	// SDL3 applies window size, position and fullscreen changes asynchronously.
+	// Wait for them like SDL2 did, so the window is in its final state from here on.
+	if (window)
+		SDL_SyncWindow(window);
+
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (HWRENDERING)
 	{
-		OglSdlSurface(vid.width, vid.height);
+		sdlhwbackend_t *backend = SDLHW_Current();
+		if (backend)
+			backend->SetMode(vid.width, vid.height);
 	}
 #endif
 
 	if (rendermode == render_soft)
 	{
 		SDL_RenderClear(renderer);
-		SDL_RenderSetLogicalSize(renderer, width, height);
+		SDL_SetRenderLogicalPresentation(renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 		// Set up Texture
 		realwidth = width;
 		realheight = height;
@@ -246,19 +249,21 @@ static void SDLSetMode(INT32 width, INT32 height, SDL_bool fullscreen, SDL_bool 
 		}
 
 		texture = SDL_CreateTexture(renderer, sw_texture_format, SDL_TEXTUREACCESS_STREAMING, width, height);
+		// SDL3 defaults to linear filtering, SDL2 defaulted to nearest
+		if (texture)
+			SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST);
 
 		// Set up SW surface
 		if (vidSurface != NULL)
 		{
-			SDL_FreeSurface(vidSurface);
+			SDL_DestroySurface(vidSurface);
 		}
 		if (vid.buffer)
 		{
 			free(vid.buffer);
 			vid.buffer = NULL;
 		}
-		SDL_PixelFormatEnumToMasks(sw_texture_format, &bpp, &rmask, &gmask, &bmask, &amask);
-		vidSurface = SDL_CreateRGBSurface(0, width, height, bpp, rmask, gmask, bmask, amask);
+		vidSurface = SDL_CreateSurface(width, height, sw_texture_format);
 	}
 
 	#ifdef EMSCRIPTEN
@@ -358,29 +363,29 @@ static INT32 Impl_SDL_Scancode_To_Keycode(SDL_Scancode code)
 
 static void SDLdoGrabMouse(void)
 {
-	SDL_ShowCursor(SDL_DISABLE);
-	SDL_SetWindowGrab(window, SDL_TRUE);
-	if (SDL_SetRelativeMouseMode(SDL_TRUE) == 0) // already warps mouse if successful
-		wrapmouseok = SDL_TRUE; // TODO: is wrapmouseok or HalfWarpMouse needed anymore?
+	SDL_HideCursor();
+	SDL_SetWindowMouseGrab(window, true);
+	if (SDL_SetWindowRelativeMouseMode(window, true)) // already warps mouse if successful
+		wrapmouseok = true; // TODO: is wrapmouseok or HalfWarpMouse needed anymore?
 }
 
 static void SDLdoUngrabMouse(void)
 {
-	SDL_ShowCursor(SDL_ENABLE);
-	SDL_SetWindowGrab(window, SDL_FALSE);
-	wrapmouseok = SDL_FALSE;
-	SDL_SetRelativeMouseMode(SDL_FALSE);
+	SDL_ShowCursor();
+	SDL_SetWindowMouseGrab(window, false);
+	wrapmouseok = false;
+	SDL_SetWindowRelativeMouseMode(window, false);
 }
 
 void SDLforceUngrabMouse(void)
 {
-	if (SDL_WasInit(SDL_INIT_VIDEO)==SDL_INIT_VIDEO && window != NULL)
+	if (SDL_WasInit(SDL_INIT_VIDEO) && window != NULL)
 		SDLdoUngrabMouse();
 }
 
 void I_UpdateMouseGrab(void)
 {
-	if (SDL_WasInit(SDL_INIT_VIDEO) == SDL_INIT_VIDEO && window != NULL
+	if (SDL_WasInit(SDL_INIT_VIDEO) && window != NULL
 	&& SDL_GetMouseFocus() == window && SDL_GetKeyboardFocus() == window
 	&& !IGNORE_MOUSE_GRAB)
 		SDLdoGrabMouse();
@@ -391,7 +396,7 @@ static void VID_Command_NumModes_f (void)
 	CONS_Printf(M_GetText("%d video mode(s) available(s)\n"), VID_NumModes());
 }
 
-// SDL2 doesn't have SDL_GetVideoSurface or a lot of the SDL_Surface flags that SDL 1.2 had
+// SDL doesn't have SDL_GetVideoSurface or a lot of the SDL_Surface flags that SDL 1.2 had
 static void SurfaceInfo(const SDL_Surface *infoSurface, const char *SurfaceText)
 {
 	INT32 vfBPP;
@@ -402,23 +407,21 @@ static void SurfaceInfo(const SDL_Surface *infoSurface, const char *SurfaceText)
 	if (!SurfaceText)
 		SurfaceText = M_GetText("Unknown Surface");
 
-	vfBPP = infoSurface->format?infoSurface->format->BitsPerPixel:0;
+	vfBPP = SDL_BITSPERPIXEL(infoSurface->format);
 
 	CONS_Printf("\x82" "%s\n", SurfaceText);
 	CONS_Printf(M_GetText(" %ix%i at %i bit color\n"), infoSurface->w, infoSurface->h, vfBPP);
 
-	if (infoSurface->flags&SDL_PREALLOC)
+	if (infoSurface->flags&SDL_SURFACE_PREALLOCATED)
 		CONS_Printf("%s", M_GetText(" Uses preallocated memory\n"));
 	else
 		CONS_Printf("%s", M_GetText(" Stored in system memory\n"));
-	if (infoSurface->flags&SDL_RLEACCEL)
-		CONS_Printf("%s", M_GetText(" Colorkey RLE acceleration blit\n"));
 }
 
 static void VID_Command_Info_f (void)
 {
 #if 0
-	SDL2STUB();
+	SDLSTUB();
 #else
 #if 0
 	const SDL_VideoInfo *videoInfo;
@@ -441,7 +444,7 @@ static void VID_Command_Info_f (void)
 		if (videoInfo->blit_sw)
 		{
 			CONS_Printf("%s", M_GetText(" Accelerated blits SW-2-HW\n"));
-			if (!M_CheckParm("-noblit")) videoblitok = SDL_TRUE;
+			if (!M_CheckParm("-noblit")) videoblitok = true;
 		}
 		if (videoInfo->blit_sw_CC)
 			CONS_Printf("%s", M_GetText(" Accelerated blits SW-2-HW with Colorkey\n"));
@@ -457,7 +460,7 @@ static void VID_Command_Info_f (void)
 		//*vfmt
 	}
 #else
-	if (!M_CheckParm("-noblit")) videoblitok = SDL_TRUE;
+	if (!M_CheckParm("-noblit")) videoblitok = true;
 #endif
 	SurfaceInfo(vidSurface, M_GetText("Current Video Mode"));
 #endif
@@ -467,7 +470,7 @@ static void VID_Command_ModeList_f(void)
 {
 	// List windowed modes
 	INT32 i = 0;
-	CONS_Printf("NOTE: Under SDL2, all modes are supported on all platforms.\n");
+	CONS_Printf("NOTE: Under SDL, all modes are supported on all platforms.\n");
 	CONS_Printf("Under opengl, fullscreen only supports native desktop resolution.\n");
 	CONS_Printf("Under software, the mode is stretched up to desktop resolution.\n");
 	for (i = 0; i < MAXWINMODES; i++)
@@ -500,88 +503,36 @@ static void VID_Command_Mode_f (void)
 	}
 }
 
-static inline void SDLJoyRemap(event_t *event)
-{
-	(void)event;
-}
-
-static INT32 SDLJoyAxis(const Sint16 axis, evtype_t which)
-{
-	// -32768 to 32767
-	INT32 raxis = axis/32;
-	if (which == ev_joystick)
-	{
-		if (Joystick.bGamepadStyle)
-		{
-			// gamepad control type, on or off, live or die
-			if (raxis < -(JOYAXISRANGE/2))
-				raxis = -1;
-			else if (raxis > (JOYAXISRANGE/2))
-				raxis = 1;
-			else
-				raxis = 0;
-		}
-		else
-		{
-			raxis = JoyInfo.scale!=1?((raxis/JoyInfo.scale)*JoyInfo.scale):raxis;
-
-#ifdef SDL_JDEADZONE
-			if (-SDL_JDEADZONE <= raxis && raxis <= SDL_JDEADZONE)
-				raxis = 0;
-#endif
-		}
-	}
-	else if (which == ev_joystick2)
-	{
-		if (Joystick2.bGamepadStyle)
-		{
-			// gamepad control type, on or off, live or die
-			if (raxis < -(JOYAXISRANGE/2))
-				raxis = -1;
-			else if (raxis > (JOYAXISRANGE/2))
-				raxis = 1;
-			else raxis = 0;
-		}
-		else
-		{
-			raxis = JoyInfo2.scale!=1?((raxis/JoyInfo2.scale)*JoyInfo2.scale):raxis;
-
-#ifdef SDL_JDEADZONE
-			if (-SDL_JDEADZONE <= raxis && raxis <= SDL_JDEADZONE)
-				raxis = 0;
-#endif
-		}
-	}
-	return raxis;
-}
-
 static void Impl_HandleWindowEvent(SDL_WindowEvent evt)
 {
-	static SDL_bool firsttimeonmouse = SDL_TRUE;
-	static SDL_bool mousefocus = SDL_TRUE;
-	static SDL_bool kbfocus = SDL_TRUE;
+	static bool firsttimeonmouse = true;
+	static bool mousefocus = true;
+	static bool kbfocus = true;
 
-	switch (evt.event)
+	switch (evt.type)
 	{
-		case SDL_WINDOWEVENT_ENTER:
-			mousefocus = SDL_TRUE;
+		case SDL_EVENT_WINDOW_MOUSE_ENTER:
+			mousefocus = true;
 			break;
-		case SDL_WINDOWEVENT_LEAVE:
-			mousefocus = SDL_FALSE;
+		case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+			mousefocus = false;
 			break;
-		case SDL_WINDOWEVENT_FOCUS_GAINED:
-			kbfocus = SDL_TRUE;
-			mousefocus = SDL_TRUE;
+		case SDL_EVENT_WINDOW_FOCUS_GAINED:
+			kbfocus = true;
+			mousefocus = true;
 			break;
-		case SDL_WINDOWEVENT_FOCUS_LOST:
-			kbfocus = SDL_FALSE;
-			mousefocus = SDL_FALSE;
+		case SDL_EVENT_WINDOW_FOCUS_LOST:
+			kbfocus = false;
+			mousefocus = false;
 			break;
-		case SDL_WINDOWEVENT_MAXIMIZED:
+		case SDL_EVENT_WINDOW_MAXIMIZED:
 			break;
-		case SDL_WINDOWEVENT_MOVED:
+		case SDL_EVENT_WINDOW_MOVED:
 			window_x = evt.data1;
 			window_y = evt.data2;
+			break;
+		default:
+			break;
 	}
 
 	if (mousefocus && kbfocus)
@@ -591,11 +542,14 @@ static void Impl_HandleWindowEvent(SDL_WindowEvent evt)
 		if (!paused)
 			S_ResumeAudio(); //resume it
 
+		I_ToggleControllerRumble(true);
+		P_UnpauseRumble(NULL);
+
 		if (!firsttimeonmouse)
 		{
 			if (cv_usemouse.value) I_StartupMouse();
 		}
-		//else firsttimeonmouse = SDL_FALSE;
+		//else firsttimeonmouse = false;
 
 		if (USE_MOUSEINPUT && !IGNORE_MOUSE_GRAB)
 			SDLdoGrabMouse();
@@ -616,6 +570,10 @@ static void Impl_HandleWindowEvent(SDL_WindowEvent evt)
 		}
 		memset(gamekeydown, 0, NUMKEYS); // TODO this is a scary memset
 
+		I_ToggleControllerRumble(false);
+		if (P_AutoPause())
+			P_PauseRumble(NULL);
+
 		if (MOUSE_MENU)
 		{
 			SDLdoUngrabMouse();
@@ -627,11 +585,11 @@ static void Impl_HandleWindowEvent(SDL_WindowEvent evt)
 static void Impl_HandleKeyboardEvent(SDL_KeyboardEvent evt, Uint32 type)
 {
 	event_t event;
-	if (type == SDL_KEYUP)
+	if (type == SDL_EVENT_KEY_UP)
 	{
 		event.type = ev_keyup;
 	}
-	else if (type == SDL_KEYDOWN)
+	else if (type == SDL_EVENT_KEY_DOWN)
 	{
 		event.type = ev_keydown;
 	}
@@ -639,7 +597,7 @@ static void Impl_HandleKeyboardEvent(SDL_KeyboardEvent evt, Uint32 type)
 	{
 		return;
 	}
-	event.data1 = Impl_SDL_Scancode_To_Keycode(evt.keysym.scancode);
+	event.data1 = Impl_SDL_Scancode_To_Keycode(evt.scancode);
 	if (event.data1) D_PostEvent(&event);
 }
 
@@ -658,13 +616,13 @@ static void Impl_HandleMouseMotionEvent(SDL_MouseMotionEvent evt)
 
 		// If using relative mouse mode, don't post an event_t just now,
 		// add on the offsets so we can make an overall event later.
-		if (SDL_GetRelativeMouseMode())
+		if (SDL_GetWindowRelativeMouseMode(window))
 		{
 			if (SDL_GetMouseFocus() == window && SDL_GetKeyboardFocus() == window)
 			{
 				mousemovex +=  evt.xrel;
 				mousemovey += -evt.yrel;
-				SDL_SetWindowGrab(window, SDL_TRUE);
+				SDL_SetWindowMouseGrab(window, true);
 			}
 			firstmove = false;
 			return;
@@ -672,7 +630,7 @@ static void Impl_HandleMouseMotionEvent(SDL_MouseMotionEvent evt)
 
 		// If the event is from warping the pointer to middle
 		// of the screen then ignore it.
-		if ((evt.x == realwidth/2) && (evt.y == realheight/2))
+		if (((INT32)evt.x == realwidth/2) && ((INT32)evt.y == realheight/2))
 		{
 			firstmove = false;
 			return;
@@ -685,9 +643,6 @@ static void Impl_HandleMouseMotionEvent(SDL_MouseMotionEvent evt)
 		if (SDL_GetMouseFocus() == window && SDL_GetKeyboardFocus() == window)
 		{
 			SDLdoGrabMouse();
-			/*SDL_SetWindowGrab(window, SDL_TRUE);
-			if (SDL_SetRelativeMouseMode(SDL_TRUE) == 0) // already warps mouse if successful
-				wrapmouseok = SDL_TRUE; // TODO: is wrapmouseok or HalfWarpMouse needed anymore?*/
 		}
 	}
 
@@ -711,11 +666,11 @@ static void Impl_HandleMouseButtonEvent(SDL_MouseButtonEvent evt, Uint32 type)
 	/// \todo inputEvent.button.which
 	if (USE_MOUSEINPUT)
 	{
-		if (type == SDL_MOUSEBUTTONUP)
+		if (type == SDL_EVENT_MOUSE_BUTTON_UP)
 		{
 			event.type = ev_keyup;
 		}
-		else if (type == SDL_MOUSEBUTTONDOWN)
+		else if (type == SDL_EVENT_MOUSE_BUTTON_DOWN)
 		{
 			event.type = ev_keydown;
 		}
@@ -743,17 +698,17 @@ static void Impl_HandleMouseWheelEvent(SDL_MouseWheelEvent evt)
 
 	SDL_memset(&event, 0, sizeof(event_t));
 
-	if (evt.y > 0)
+	if (evt.y > 0.0f)
 	{
 		event.data1 = KEY_MOUSEWHEELUP;
 		event.type = ev_keydown;
 	}
-	if (evt.y < 0)
+	else if (evt.y < 0.0f)
 	{
 		event.data1 = KEY_MOUSEWHEELDOWN;
 		event.type = ev_keydown;
 	}
-	if (evt.y == 0)
+	else
 	{
 		event.data1 = 0;
 		event.type = ev_keyup;
@@ -764,120 +719,11 @@ static void Impl_HandleMouseWheelEvent(SDL_MouseWheelEvent evt)
 	}
 }
 
-static void Impl_HandleJoystickAxisEvent(SDL_JoyAxisEvent evt)
-{
-	event_t event;
-	SDL_JoystickID joyid[2];
-
-	// Determine the Joystick IDs for each current open joystick
-	joyid[0] = SDL_JoystickInstanceID(JoyInfo.dev);
-	joyid[1] = SDL_JoystickInstanceID(JoyInfo2.dev);
-
-	evt.axis++;
-	event.data1 = event.data2 = event.data3 = INT32_MAX;
-
-	if (evt.which == joyid[0])
-	{
-		event.type = ev_joystick;
-	}
-	else if (evt.which == joyid[1])
-	{
-		event.type = ev_joystick2;
-	}
-	else
-		return;
-
-	//axis
-	if (evt.axis > JOYAXISSET*2)
-		return;
-	//value
-	if (evt.axis%2)
-	{
-		event.data1 = evt.axis / 2;
-		event.data2 = SDLJoyAxis(evt.value, event.type);
-	}
-	else
-	{
-		evt.axis--;
-		event.data1 = evt.axis / 2;
-#ifdef __APPLE__
-		event.data3 = -SDLJoyAxis(evt.value, event.type);
-#else
-		event.data3 = SDLJoyAxis(evt.value, event.type);
-#endif
-	}
-	D_PostEvent(&event);
-}
-
-#if 0
-static void Impl_HandleJoystickHatEvent(SDL_JoyHatEvent evt)
-{
-	event_t event;
-	SDL_JoystickID joyid[2];
-
-	// Determine the Joystick IDs for each current open joystick
-	joyid[0] = SDL_JoystickInstanceID(JoyInfo.dev);
-	joyid[1] = SDL_JoystickInstanceID(JoyInfo2.dev);
-
-	if (evt.hat >= JOYHATS)
-		return; // ignore hats with too high an index
-
-	if (evt.which == joyid[0])
-	{
-		event.data1 = KEY_HAT1 + (evt.hat*4);
-	}
-	else if (evt.which == joyid[1])
-	{
-		event.data1 = KEY_2HAT1 + (evt.hat*4);
-	}
-	else return;
-
-	// NOTE: UNFINISHED
-}
-#endif
-
-static void Impl_HandleJoystickButtonEvent(SDL_JoyButtonEvent evt, Uint32 type)
-{
-	event_t event;
-	SDL_JoystickID joyid[2];
-
-	// Determine the Joystick IDs for each current open joystick
-	joyid[0] = SDL_JoystickInstanceID(JoyInfo.dev);
-	joyid[1] = SDL_JoystickInstanceID(JoyInfo2.dev);
-
-	if (evt.which == joyid[0])
-	{
-		event.data1 = KEY_JOY1;
-	}
-	else if (evt.which == joyid[1])
-	{
-		event.data1 = KEY_2JOY1;
-	}
-	else return;
-	if (type == SDL_JOYBUTTONUP)
-	{
-		event.type = ev_keyup;
-	}
-	else if (type == SDL_JOYBUTTONDOWN)
-	{
-		event.type = ev_keydown;
-	}
-	else return;
-	if (evt.button < JOYBUTTONS)
-	{
-		event.data1 += evt.button;
-	}
-	else return;
-
-	SDLJoyRemap(&event);
-	if (event.type != ev_console) D_PostEvent(&event);
-}
-
 static void Impl_HandleTextEvent(SDL_TextInputEvent evt)
 {
 	event_t event;
 	event.type = ev_text;
-	if (evt.text[1] != '\0')
+	if (!evt.text || evt.text[0] == '\0' || evt.text[1] != '\0')
 	{
 		// limit ourselves to ASCII for now, we can add UTF-8 support later
 		return;
@@ -885,6 +731,37 @@ static void Impl_HandleTextEvent(SDL_TextInputEvent evt)
 	event.data1 = evt.text[0];
 	D_PostEvent(&event);
 }
+
+#if defined (HWRENDER) && defined (__ANDROID__)
+// Android gives the window a new surface when the app comes back from the background.
+// A backend that holds on to the window (SDL GPU) can go on drawing to the old one,
+// which shows nothing, so it lets go of the window and claims it again,
+// as soon as the new surface is there.
+static boolean reclaim_window = false;
+
+static void Impl_ReclaimWindow(void)
+{
+	sdlhwbackend_t *backend = SDLHW_Current();
+
+	if (!reclaim_window)
+		return;
+
+	if (!window || !HWRENDERING || !backend || !backend->ReleaseWindow)
+	{
+		reclaim_window = false;
+		return;
+	}
+
+	// the new surface isn't there yet
+	if (!SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL))
+		return;
+
+	reclaim_window = false;
+	backend->ReleaseWindow(window);
+	if (!backend->CreateContext(window))
+		CONS_Alert(CONS_ERROR, "Couldn't claim the window again for %s: %s\n", backend->name, SDL_GetError());
+}
+#endif
 
 void I_GetEvent(void)
 {
@@ -898,177 +775,58 @@ void I_GetEvent(void)
 		return;
 	}
 
-	mousemovex = mousemovey = 0;
+	mousemovex = mousemovey = 0.0f;
 
 	while (SDL_PollEvent(&evt))
 	{
 		switch (evt.type)
 		{
-			case SDL_WINDOWEVENT:
+			case SDL_EVENT_WINDOW_MOUSE_ENTER:
+			case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+			case SDL_EVENT_WINDOW_FOCUS_GAINED:
+			case SDL_EVENT_WINDOW_FOCUS_LOST:
+			case SDL_EVENT_WINDOW_MAXIMIZED:
+			case SDL_EVENT_WINDOW_MOVED:
 				Impl_HandleWindowEvent(evt.window);
 				break;
-			case SDL_KEYUP:
-			case SDL_KEYDOWN:
+#if defined (HWRENDER) && defined (__ANDROID__)
+			case SDL_EVENT_DID_ENTER_FOREGROUND:
+				reclaim_window = true;
+				break;
+#endif
+			case SDL_EVENT_KEY_UP:
+			case SDL_EVENT_KEY_DOWN:
 				Impl_HandleKeyboardEvent(evt.key, evt.type);
 				break;
-			case SDL_TEXTINPUT:
+			case SDL_EVENT_TEXT_INPUT:
 				Impl_HandleTextEvent(evt.text);
 				break;
-			case SDL_MOUSEMOTION:
+			case SDL_EVENT_MOUSE_MOTION:
 				//if (!mouseMotionOnce)
 				Impl_HandleMouseMotionEvent(evt.motion);
 				//mouseMotionOnce = 1;
 				break;
-			case SDL_MOUSEBUTTONUP:
-			case SDL_MOUSEBUTTONDOWN:
+			case SDL_EVENT_MOUSE_BUTTON_UP:
+			case SDL_EVENT_MOUSE_BUTTON_DOWN:
 				Impl_HandleMouseButtonEvent(evt.button, evt.type);
 				break;
-			case SDL_MOUSEWHEEL:
+			case SDL_EVENT_MOUSE_WHEEL:
 				Impl_HandleMouseWheelEvent(evt.wheel);
 				break;
-			case SDL_JOYAXISMOTION:
-				Impl_HandleJoystickAxisEvent(evt.jaxis);
+			case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+				I_HandleControllerAxisEvent(evt.gaxis);
 				break;
-#if 0
-			case SDL_JOYHATMOTION:
-				Impl_HandleJoystickHatEvent(evt.jhat)
+			case SDL_EVENT_GAMEPAD_BUTTON_UP:
+			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+				I_HandleControllerButtonEvent(evt.gbutton, evt.type);
 				break;
-#endif
-			case SDL_JOYBUTTONUP:
-			case SDL_JOYBUTTONDOWN:
-				Impl_HandleJoystickButtonEvent(evt.jbutton, evt.type);
+			case SDL_EVENT_GAMEPAD_ADDED:
+				I_ControllerDeviceAdded(evt.gdevice.which);
 				break;
-			case SDL_JOYDEVICEADDED:
-				{
-					SDL_Joystick *newjoy = SDL_JoystickOpen(evt.jdevice.which);
-
-					CONS_Debug(DBG_GAMELOGIC, "Joystick device index %d added\n", evt.jdevice.which + 1);
-
-					// Because SDL's device index is unstable, we're going to cheat here a bit:
-					// For the first joystick setting that is NOT active:
-					// 1. Set cv_usejoystickX.value to the new device index (this does not change what is written to config.cfg)
-					// 2. Set OTHERS' cv_usejoystickX.value to THEIR new device index, because it likely changed
-					//    * If device doesn't exist, switch cv_usejoystick back to default value (.string)
-					//      * BUT: If that default index is being occupied, use ANOTHER cv_usejoystick's default value!
-					if (newjoy && (!JoyInfo.dev || !SDL_JoystickGetAttached(JoyInfo.dev))
-						&& JoyInfo2.dev != newjoy) // don't override a currently active device
-					{
-						cv_usejoystick.value = I_GetJoystickDeviceIndex(newjoy) + 1; // raw index would miscount filtered-out devices (e.g. iOS Accelerometer)
-
-						if (JoyInfo2.dev)
-							cv_usejoystick2.value = I_GetJoystickDeviceIndex(JoyInfo2.dev) + 1;
-						else if (atoi(cv_usejoystick2.string) != JoyInfo.oldjoy
-								&& atoi(cv_usejoystick2.string) != cv_usejoystick.value)
-							cv_usejoystick2.value = atoi(cv_usejoystick2.string);
-						else if (atoi(cv_usejoystick.string) != JoyInfo.oldjoy
-								&& atoi(cv_usejoystick.string) != cv_usejoystick.value)
-							cv_usejoystick2.value = atoi(cv_usejoystick.string);
-						else // we tried...
-							cv_usejoystick2.value = 0;
-					}
-					else if (newjoy && (!JoyInfo2.dev || !SDL_JoystickGetAttached(JoyInfo2.dev))
-						&& JoyInfo.dev != newjoy) // don't override a currently active device
-					{
-						cv_usejoystick2.value = I_GetJoystickDeviceIndex(newjoy) + 1; // see cv_usejoystick assignment above
-
-						if (JoyInfo.dev)
-							cv_usejoystick.value = I_GetJoystickDeviceIndex(JoyInfo.dev) + 1;
-						else if (atoi(cv_usejoystick.string) != JoyInfo2.oldjoy
-								&& atoi(cv_usejoystick.string) != cv_usejoystick2.value)
-							cv_usejoystick.value = atoi(cv_usejoystick.string);
-						else if (atoi(cv_usejoystick2.string) != JoyInfo2.oldjoy
-								&& atoi(cv_usejoystick2.string) != cv_usejoystick2.value)
-							cv_usejoystick.value = atoi(cv_usejoystick2.string);
-						else // we tried...
-							cv_usejoystick.value = 0;
-					}
-
-					// Was cv_usejoystick disabled in settings?
-					if (!strcmp(cv_usejoystick.string, "0") || !cv_usejoystick.value)
-						cv_usejoystick.value = 0;
-					else if (atoi(cv_usejoystick.string) <= I_NumJoys() // don't mess if we intentionally set higher than NumJoys
-						     && cv_usejoystick.value) // update the cvar ONLY if a device exists
-						CV_SetValue(&cv_usejoystick, cv_usejoystick.value);
-
-					if (!strcmp(cv_usejoystick2.string, "0") || !cv_usejoystick2.value)
-						cv_usejoystick2.value = 0;
-					else if (atoi(cv_usejoystick2.string) <= I_NumJoys() // don't mess if we intentionally set higher than NumJoys
-					         && cv_usejoystick2.value) // update the cvar ONLY if a device exists
-						CV_SetValue(&cv_usejoystick2, cv_usejoystick2.value);
-
-					// Update all joysticks' init states
-					// This is a little wasteful since cv_usejoystick already calls this, but
-					// we need to do this in case CV_SetValue did nothing because the string was already same.
-					// if the device is already active, this should do nothing, effectively.
-					I_InitJoystick();
-					I_InitJoystick2();
-
-					CONS_Debug(DBG_GAMELOGIC, "Joystick1 device index: %d\n", JoyInfo.oldjoy);
-					CONS_Debug(DBG_GAMELOGIC, "Joystick2 device index: %d\n", JoyInfo2.oldjoy);
-
-					// update the menu
-					if (currentMenu == &OP_JoystickSetDef)
-						M_SetupJoystickMenu(0);
-
-					if (JoyInfo.dev != newjoy && JoyInfo2.dev != newjoy)
-						SDL_JoystickClose(newjoy);
-				}
+			case SDL_EVENT_GAMEPAD_REMOVED:
+				I_ControllerDeviceRemoved();
 				break;
-			case SDL_JOYDEVICEREMOVED:
-				if (JoyInfo.dev && !SDL_JoystickGetAttached(JoyInfo.dev))
-				{
-					CONS_Debug(DBG_GAMELOGIC, "Joystick1 removed, device index: %d\n", JoyInfo.oldjoy);
-					I_ShutdownJoystick();
-				}
-
-				if (JoyInfo2.dev && !SDL_JoystickGetAttached(JoyInfo2.dev))
-				{
-					CONS_Debug(DBG_GAMELOGIC, "Joystick2 removed, device index: %d\n", JoyInfo2.oldjoy);
-					I_ShutdownJoystick2();
-				}
-
-				// Update the device indexes, because they likely changed
-				// * If device doesn't exist, switch cv_usejoystick back to default value (.string)
-				//   * BUT: If that default index is being occupied, use ANOTHER cv_usejoystick's default value!
-				if (JoyInfo.dev)
-					cv_usejoystick.value = JoyInfo.oldjoy = I_GetJoystickDeviceIndex(JoyInfo.dev) + 1;
-				else if (atoi(cv_usejoystick.string) != JoyInfo2.oldjoy)
-					cv_usejoystick.value = atoi(cv_usejoystick.string);
-				else if (atoi(cv_usejoystick2.string) != JoyInfo2.oldjoy)
-					cv_usejoystick.value = atoi(cv_usejoystick2.string);
-				else // we tried...
-					cv_usejoystick.value = 0;
-
-				if (JoyInfo2.dev)
-					cv_usejoystick2.value = JoyInfo2.oldjoy = I_GetJoystickDeviceIndex(JoyInfo2.dev) + 1;
-				else if (atoi(cv_usejoystick2.string) != JoyInfo.oldjoy)
-					cv_usejoystick2.value = atoi(cv_usejoystick2.string);
-				else if (atoi(cv_usejoystick.string) != JoyInfo.oldjoy)
-					cv_usejoystick2.value = atoi(cv_usejoystick.string);
-				else // we tried...
-					cv_usejoystick2.value = 0;
-
-				// Was cv_usejoystick disabled in settings?
-				if (!strcmp(cv_usejoystick.string, "0"))
-					cv_usejoystick.value = 0;
-				else if (atoi(cv_usejoystick.string) <= I_NumJoys() // don't mess if we intentionally set higher than NumJoys
-						 && cv_usejoystick.value) // update the cvar ONLY if a device exists
-					CV_SetValue(&cv_usejoystick, cv_usejoystick.value);
-
-				if (!strcmp(cv_usejoystick2.string, "0"))
-					cv_usejoystick2.value = 0;
-				else if (atoi(cv_usejoystick2.string) <= I_NumJoys() // don't mess if we intentionally set higher than NumJoys
-						 && cv_usejoystick2.value) // update the cvar ONLY if a device exists
-					CV_SetValue(&cv_usejoystick2, cv_usejoystick2.value);
-
-				CONS_Debug(DBG_GAMELOGIC, "Joystick1 device index: %d\n", JoyInfo.oldjoy);
-				CONS_Debug(DBG_GAMELOGIC, "Joystick2 device index: %d\n", JoyInfo2.oldjoy);
-
-				// update the menu
-				if (currentMenu == &OP_JoystickSetDef)
-					M_SetupJoystickMenu(0);
-			 	break;
-			case SDL_QUIT:
+			case SDL_EVENT_QUIT:
 				if (Playing())
 					LUAh_GameQuit();
 				I_Quit();
@@ -1077,27 +835,42 @@ void I_GetEvent(void)
 	}
 
 	// Send all relative mouse movement as one single mouse event.
-	if (mousemovex || mousemovey)
+	if (fpclassify(mousemovex) != FP_ZERO || fpclassify(mousemovey) != FP_ZERO)
 	{
 		event_t event;
-		int wwidth, wheight;
-		SDL_GetWindowSize(window, &wwidth, &wheight);
+		float xscale = 1.0f, yscale = 1.0f;
 		//SDL_memset(&event, 0, sizeof(event_t));
+
+		// SDL2 scaled relative motion down by the renderer's logical size, which the
+		// software renderer undid here; SDL3 always reports motion in window coordinates.
+		// OpenGL has no SDL renderer, so there the scale was (and still is) applied as is.
+		if (rendermode != render_soft)
+		{
+			int wwidth, wheight;
+			SDL_GetWindowSize(window, &wwidth, &wheight);
+			xscale = (float)wwidth / (float)realwidth;
+			yscale = (float)wheight / (float)realheight;
+		}
+
 		event.type = ev_mouse;
 		event.data1 = 0;
-		event.data2 = (INT32)lround(mousemovex * ((float)wwidth / (float)realwidth));
-		event.data3 = (INT32)lround(mousemovey * ((float)wheight / (float)realheight));
+		event.data2 = (INT32)lround(mousemovex * xscale);
+		event.data3 = (INT32)lround(mousemovey * yscale);
 		D_PostEvent(&event);
 	}
 
 	// In order to make wheels act like buttons, we have to set their state to Up.
 	// This is because wheel messages don't have an up/down state.
 	gamekeydown[KEY_MOUSEWHEELDOWN] = gamekeydown[KEY_MOUSEWHEELUP] = 0;
+
+#if defined (HWRENDER) && defined (__ANDROID__)
+	Impl_ReclaimWindow();
+#endif
 }
 
 void I_StartupMouse(void)
 {
-	static SDL_bool firsttimeonmouse = SDL_TRUE;
+	static bool firsttimeonmouse = true;
 
 	if (disable_mouse)
 		return;
@@ -1107,7 +880,7 @@ void I_StartupMouse(void)
 		HalfWarpMouse(realwidth, realheight); // warp to center
 	}
 	else
-		firsttimeonmouse = SDL_FALSE;
+		firsttimeonmouse = false;
 	if (cv_usemouse.value && !IGNORE_MOUSE_GRAB)
 		SDLdoGrabMouse();
 	else
@@ -1125,33 +898,35 @@ void I_OsPolling(void)
 	if (consolevent)
 		I_GetConsoleEvents();
 #endif
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
-	{
-		SDL_JoystickUpdate();
-		I_GetJoystickEvents();
-		I_GetJoystick2Events();
-	}
 
+	I_UpdateControllers();
 	I_GetMouseEvents();
 
 	I_GetEvent();
+
+	if (quitsignal)
+	{
+		if (Playing())
+			LUAh_GameQuit();
+		I_Quit();
+	}
 
 	mod = SDL_GetModState();
 	/* Handle here so that our state is always synched with the system. */
 	shiftdown = ctrldown = altdown = 0;
 	capslock = false;
-	if (mod & KMOD_LSHIFT) shiftdown |= 1;
-	if (mod & KMOD_RSHIFT) shiftdown |= 2;
+	if (mod & SDL_KMOD_LSHIFT) shiftdown |= 1;
+	if (mod & SDL_KMOD_RSHIFT) shiftdown |= 2;
 #ifdef __APPLE__
-	if (mod & KMOD_LGUI)    ctrldown |= 1;
-	if (mod & KMOD_RGUI)    ctrldown |= 2;
+	if (mod & SDL_KMOD_LGUI)    ctrldown |= 1;
+	if (mod & SDL_KMOD_RGUI)    ctrldown |= 2;
 #else
-	if (mod & KMOD_LCTRL)   ctrldown |= 1;
-	if (mod & KMOD_RCTRL)   ctrldown |= 2;
+	if (mod & SDL_KMOD_LCTRL)   ctrldown |= 1;
+	if (mod & SDL_KMOD_RCTRL)   ctrldown |= 2;
 #endif
-	if (mod & KMOD_LALT)     altdown |= 1;
-	if (mod & KMOD_RALT)     altdown |= 2;
-	if (mod & KMOD_CAPS) capslock = true;
+	if (mod & SDL_KMOD_LALT)     altdown |= 1;
+	if (mod & SDL_KMOD_RALT)     altdown |= 2;
+	if (mod & SDL_KMOD_CAPS) capslock = true;
 }
 
 //
@@ -1164,19 +939,21 @@ void I_UpdateNoBlit(void)
 	if (exposevideo)
 	{
 #ifdef HWRENDER
-		if (rendermode == render_opengl)
+		if (HWRENDERING)
 		{
-			OglSdlFinishUpdate(cv_vidwait.value);
+			sdlhwbackend_t *backend = SDLHW_Current();
+			if (backend)
+				backend->FinishUpdate(cv_vidwait.value);
 		}
 		else
 #endif
 		if (rendermode == render_soft)
 		{
-			SDL_RenderCopy(renderer, texture, NULL, NULL);
+			SDL_RenderTexture(renderer, texture, NULL, NULL);
 			SDL_RenderPresent(renderer);
 		}
 	}
-	exposevideo = SDL_FALSE;
+	exposevideo = false;
 }
 
 // I_SkipFrame
@@ -1252,12 +1029,15 @@ void I_FinishUpdate(void)
 		SDL_UnlockSurface(vidSurface);
 
 		SDL_RenderClear(renderer);
-		SDL_RenderCopy(renderer, texture, &src_rect, NULL);
+		SDL_FRect src_frect;
+		SDL_RectToFRect(&src_rect, &src_frect);
+		SDL_RenderTexture(renderer, texture, &src_frect, NULL);
 		SDL_RenderPresent(renderer);
 	}
 #ifdef HWRENDER
-	else if (rendermode == render_opengl)
+	else if (HWRENDERING)
 	{
+		sdlhwbackend_t *backend = SDLHW_Current();
 		// Final postprocess step of palette rendering, after everything else has been drawn.
 	if (HWR_ShouldUsePaletteRendering())
 	{
@@ -1266,10 +1046,11 @@ void I_FinishUpdate(void)
 		HWD.pfnDrawScreenTexture(HWD_SCREENTEXTURE_GENERIC2, NULL, 0);
 		HWD.pfnUnSetShader();
 	}
-		OglSdlFinishUpdate(cv_vidwait.value);
+		if (backend)
+			backend->FinishUpdate(cv_vidwait.value);
 	}
 #endif
-	exposevideo = SDL_FALSE;
+	exposevideo = false;
 }
 
 //
@@ -1427,7 +1208,7 @@ INT32 VID_GetModeForSize(INT32 w, INT32 h)
 
 void VID_PrepareModeList(void)
 {
-	// Under SDL2, we just use the windowed modes list, and scale in windowed fullscreen.
+	// Under SDL, we just use the windowed modes list, and scale in windowed fullscreen.
 	allow_fullscreen = true;
 #if 0
 	INT32 i;
@@ -1464,8 +1245,8 @@ void VID_PrepareModeList(void)
 static UINT32 refresh_rate;
 static UINT32 VID_GetRefreshRate(void)
 {
-	 int index = SDL_GetWindowDisplayIndex(window);
-	SDL_DisplayMode m;
+	SDL_DisplayID display;
+	const SDL_DisplayMode *m;
 
 	if (SDL_WasInit(SDL_INIT_VIDEO) == 0)
 	{
@@ -1473,61 +1254,69 @@ static UINT32 VID_GetRefreshRate(void)
 		return 0;
 	}
 
-	if (SDL_GetCurrentDisplayMode(index, &m) != 0)
+	display = window ? SDL_GetDisplayForWindow(window) : 0;
+	if (!display)
+		display = SDL_GetPrimaryDisplay();
+
+	m = SDL_GetCurrentDisplayMode(display);
+	if (m == NULL)
 	{
 		// Error has occurred.
 		return 0;
 	}
 
-	return m.refresh_rate;
+	return (UINT32)lroundf(m->refresh_rate);
 }
 
 
-static SDL_bool Impl_CreateContext(void)
+static bool Impl_CreateContext(void)
 {
 	// Renderer-specific stuff
 #ifdef HWRENDER
-	if ((rendermode == render_opengl)
-	&& (vid.glstate != VID_GL_LIBRARY_ERROR))
+	if (HWRENDERING && (VID_HardwareState(rendermode) != VID_GL_LIBRARY_ERROR))
 	{
-		if (!sdlglcontext)
-			sdlglcontext = SDL_GL_CreateContext(window);
-		if (sdlglcontext == NULL)
+		sdlhwbackend_t *backend = SDLHW_Current();
+		if (backend && !backend->CreateContext(window))
 		{
-			SDL_DestroyWindow(window);
-			I_Error("Failed to create a GL context: %s\n", SDL_GetError());
+			CONS_Printf(M_GetText("Couldn't create the %s context: %s\n"), backend->name, SDL_GetError());
+			return false;
 		}
-		SDL_GL_MakeCurrent(window, sdlglcontext);
 	}
 	else
 #endif
 	if (rendermode == render_soft)
 	{
-		int flags = 0; // Use this to set SDL_RENDERER_* flags now
-		if (usesdl2soft)
-			flags |= SDL_RENDERER_SOFTWARE;
-		else if (cv_vidwait.value)
-			flags |= SDL_RENDERER_PRESENTVSYNC;
-
 		if (!renderer)
-			renderer = SDL_CreateRenderer(window, -1, flags);
+		{
+#ifdef __EMSCRIPTEN__
+			// A canvas only ever gets one kind of context, so if SDL's renderer took a WebGL one,
+			// the SDL GPU renderer couldn't use WebGPU on it afterwards (and the other way around).
+			// SDL's renderer is made with SDL GPU too, then, unless the browser has no WebGPU.
+			if (!usesoftrenderer)
+				renderer = SDL_CreateRenderer(window, "gpu");
+			if (!renderer)
+#endif
+			renderer = SDL_CreateRenderer(window, usesoftrenderer ? SDL_SOFTWARE_RENDERER : NULL);
+			if (renderer && !usesoftrenderer)
+				SDL_SetRenderVSync(renderer, cv_vidwait.value ? 1 : 0);
+		}
 		if (renderer == NULL)
 		{
 			CONS_Printf(M_GetText("Couldn't create rendering context: %s\n"), SDL_GetError());
-			return SDL_FALSE;
+			return false;
 		}
-		SDL_RenderSetLogicalSize(renderer, BASEVIDWIDTH, BASEVIDHEIGHT);
+		SDL_SetRenderLogicalPresentation(renderer, BASEVIDWIDTH, BASEVIDHEIGHT, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 	}
-	return SDL_TRUE;
+	return true;
 }
 
-void VID_CheckGLLoaded(rendermode_t oldrender)
+void VID_CheckHardwareLoaded(rendermode_t oldrender)
 {
 #ifdef HWRENDER
-	if (vid.glstate == VID_GL_LIBRARY_ERROR) // Well, it didn't work the first time anyway.
+	if (VID_HardwareState(rendermode) == VID_GL_LIBRARY_ERROR) // Well, it didn't work the first time anyway.
 	{
 		rendermode = oldrender;
-		if (chosenrendermode == render_opengl) // fallback to software
+		if (RENDERMODE_IS_HARDWARE(chosenrendermode)) // fallback to software
 			rendermode = render_soft;
 		if (setrenderneeded)
 		{
@@ -1544,6 +1333,11 @@ static void Impl_DestroyWindow(void)
 	// Destroy the current window, if it exists.
 	if (window)
 	{
+#ifdef __APPLE__
+		// Let Metal's pending main-queue work run while the window's layer is still alive.
+		SDL_PumpEvents();
+#endif
+		SDLHW_ReleaseWindow(window);
 		SDL_DestroyWindow(window);
 		window = NULL;
 	}
@@ -1571,37 +1365,74 @@ void VID_CheckRenderer(void)
 		rendermode = setrenderneeded;
 		rendererchanged = true;
 
-#if defined(__APPLE__) && defined(HWRENDER)
-		// macOS needs the window and rendering context to be remade on every renderer switch, or else the video will freeze.
-		Impl_DestroyWindow();
+#ifdef HWRENDER
+		if (HWRENDERING)
+		{
+			// The mode the player asked for. VID_CheckHardwareLoaded
+			// and VID_StartupHardware can change rendermode.
+			const rendermode_t hwmode = rendermode;
+			sdlhwbackend_t *oldbackend = SDLHW_GetBackend(oldrenderer);
+#if !defined(__APPLE__) && !defined(_WIN32)
+			sdlhwbackend_t *newbackend = SDLHW_GetBackend(hwmode);
+#endif
+			INT32 hwstate;
+
+			VID_CheckHardwareLoaded(oldrenderer);
+
+			// Going from a hardware backend to another one: whatever was
+			// uploaded to the old one can't be used with the new one.
+			if (rendermode == hwmode && hwmode != oldrenderer
+			&& oldbackend && oldbackend->state == VID_GL_LIBRARY_LOADED)
+				HWR_DriverDeactivate(oldrenderer);
+
+#if (defined(__APPLE__) || defined(_WIN32))
+			// macOS and Windows need the window and rendering context to be remade on every renderer switch, or else the video will freeze.
+			Impl_DestroyWindow();
+#else
+			// Some backends can't be moved between windows.
+			if (rendermode == hwmode && hwmode != oldrenderer
+			&& ((oldbackend && oldbackend->needsnewwindow) || (newbackend && newbackend->needsnewwindow)))
+				Impl_DestroyWindow();
 #endif
 
-#ifdef HWRENDER
-		if (rendermode == render_opengl)
-		{
-			VID_CheckGLLoaded(oldrenderer);
+			// Initialise the backend before calling SDLSetMode!!!
+			// This is because SDLSetMode calls the backend's SetMode, which needs it.
+			hwstate = VID_HardwareState(hwmode);
+			VID_StartupHardware(hwmode);
 
-			// Initialise OpenGL before calling SDLSetMode!!!
-			// This is because SDLSetMode calls OglSdlSurface.
-			if (vid.glstate == VID_GL_LIBRARY_NOTLOADED)
+			if (hwstate == VID_GL_LIBRARY_NOTLOADED)
 			{
-				VID_StartupOpenGL();
 				// Loaded successfully!
-				if (vid.glstate == VID_GL_LIBRARY_LOADED)
+				if (VID_HardwareState(hwmode) == VID_GL_LIBRARY_LOADED)
 				{
-#ifndef __APPLE__
-					Impl_DestroyWindow();
+#if !defined(__APPLE__) && !defined(_WIN32)
+					if (!newbackend->needsnewwindow) // already done otherwise
+					{
+						Impl_DestroyWindow();
 
-					// Create a new window.
-					Impl_CreateWindow(USE_FULLSCREEN);
+						// Create a new window.
+						Impl_CreateWindow(USE_FULLSCREEN);
 
-					// From there, the OpenGL context was already created.
-					contextcreated = true;
+						// From there, the graphics context was already created.
+						contextcreated = true;
+					}
 #endif // __APPLE__
 				}
 			}
-			else if (vid.glstate == VID_GL_LIBRARY_ERROR)
+			else if (hwstate == VID_GL_LIBRARY_ERROR)
 				rendererchanged = false;
+		}
+		else
+		{
+#if (defined(__APPLE__) || defined(_WIN32)) && defined(HWRENDER)
+			// macOS and Windows need the window and rendering context to be remade on every renderer switch, or else the video will freeze.
+			Impl_DestroyWindow();
+#else
+			// Leaving a backend that can't share its window
+			sdlhwbackend_t *oldbackend = SDLHW_GetBackend(oldrenderer);
+			if (oldbackend && oldbackend->needsnewwindow)
+				Impl_DestroyWindow();
+#endif
 		}
 #endif // HWRENDER
 
@@ -1615,7 +1446,7 @@ void VID_CheckRenderer(void)
 		setrenderneeded = 0;
 	}
 
-	SDLSetMode(vid.width, vid.height, USE_FULLSCREEN, (rendererchanged ? SDL_FALSE : SDL_TRUE));
+	SDLSetMode(vid.width, vid.height, USE_FULLSCREEN, (rendererchanged ? false : true));
 	Impl_VideoSetupBuffer();
 
 	if (rendermode == render_soft)
@@ -1624,14 +1455,14 @@ void VID_CheckRenderer(void)
 		if (rendererchanged)
 		{
 #ifdef HWRENDER
-			if (vid.glstate == VID_GL_LIBRARY_LOADED)  // Only if OpenGL ever loaded!
+			if (vid.glstate == VID_GL_LIBRARY_LOADED)  // Only if a hardware backend ever loaded!
 				HWR_FreeTextureCache();
 #endif
 			SCR_SetDrawFuncs();
 		}
 	}
 #ifdef HWRENDER
-	else if (rendermode == render_opengl)
+	else if (HWRENDERING)
 	{
 		if (rendererchanged)
 		{
@@ -1654,20 +1485,22 @@ INT32 VID_SetMode(INT32 modeNum)
 #ifdef NATIVESCREENRES
 	if (cv_nativeres.value)
 	{
-		int i;
-		SDL_DisplayMode resolution;
+		int i, numdisplays = 0;
+		SDL_DisplayID *displays = SDL_GetDisplays(&numdisplays);
 
-		for (i = 0; i < SDL_GetNumVideoDisplays(); i++)
+		for (i = 0; displays && i < numdisplays; i++)
 		{
-			int nodisplay = SDL_GetCurrentDisplayMode(i, &resolution);
-			if (!nodisplay)
+			const SDL_DisplayMode *resolution = SDL_GetCurrentDisplayMode(displays[i]);
+			if (resolution)
 			{
-				vid.width = (INT32)(resolution.w) / (cv_nativeresdiv.value);
-				vid.height = (INT32)(resolution.h) / (cv_nativeresdiv.value);
+				// SDL3 display modes are in window coordinates; scale to pixels
+				float density = resolution->pixel_density > 0.0f ? resolution->pixel_density : 1.0f;
+				vid.width = (INT32)(resolution->w * density) / (cv_nativeresdiv.value);
+				vid.height = (INT32)(resolution->h * density) / (cv_nativeresdiv.value);
 
 #if TARGET_OS_IPHONE
 				// hack to fix NATIVESCREENRES on iOS
-				// SDL2 won't report anything other than a portrait resolution
+				// SDL may not report anything other than a portrait resolution
 				if (vid.width < vid.height)
 				{
 					INT32 temp = vid.width;
@@ -1689,6 +1522,7 @@ INT32 VID_SetMode(INT32 modeNum)
 				break;
 			}
 		}
+		SDL_free(displays);
 
 		vid.modenum = VID_GetModeForSize(cv_scr_width.value, cv_scr_height.value);
 	}
@@ -1712,41 +1546,37 @@ INT32 VID_SetMode(INT32 modeNum)
 	refresh_rate = VID_GetRefreshRate();
 
 	VID_CheckRenderer();
-	return SDL_TRUE;
+	return 1;
 }
 
-static SDL_bool Impl_CreateWindow(SDL_bool fullscreen)
+static bool Impl_CreateWindow(bool fullscreen)
 {
-	int flags = 0;
+	SDL_WindowFlags flags = 0;
 
 	if (rendermode == render_none) // dedicated
-		return SDL_TRUE; // Monster Iestyn -- not sure if it really matters what we return here tbh
+		return true; // Monster Iestyn -- not sure if it really matters what we return here tbh
 
 	if (window != NULL)
-		return SDL_FALSE;
+		return false;
 
 	if (fullscreen)
-		flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+		flags |= SDL_WINDOW_FULLSCREEN;
 
 	if (borderlesswindow)
 		flags |= SDL_WINDOW_BORDERLESS;
 
 #ifdef HWRENDER
-	if (rendermode == render_opengl)
+	if (HWRENDERING)
 	{
-		if (vid.glstate == VID_GL_LIBRARY_LOADED)
-			flags |= SDL_WINDOW_OPENGL;
-
-		// Without a 24-bit depth buffer many visuals are ruined by z-fighting.
-		// Some GPU drivers may give us a 16-bit depth buffer since the
-		// default value for SDL_GL_DEPTH_SIZE is 16.
-		SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+		sdlhwbackend_t *backend = SDLHW_Current();
+		if (backend)
+			backend->WindowFlags(&flags);
 	}
 #endif
 
 #if TARGET_OS_IPHONE
 	// iOS requires apps to size their content based on screen coordinates rather than content size.
-	flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+	flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #endif
 
 #ifdef MOBILE_PLATFORM
@@ -1754,14 +1584,27 @@ static SDL_bool Impl_CreateWindow(SDL_bool fullscreen)
 #endif
 
 	// Create a window
-	window = SDL_CreateWindow("SRB2 Legacy "VERSIONSTRING, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-			realwidth, realheight, flags);
+	window = SDL_CreateWindow("SRB2 Legacy "VERSIONSTRING, realwidth, realheight, flags);
 
 	if (window == NULL)
 	{
 		CONS_Printf(M_GetText("Couldn't create window: %s\n"), SDL_GetError());
-		return SDL_FALSE;
+		return false;
 	}
+
+#ifdef __EMSCRIPTEN__
+	// The launcher hides the canvas until the game starts, so SDL takes its size to be 0x0,
+	// which WebGPU can't draw to. Give it the game's size until the launcher sets the real one.
+	{
+		int w = 0, h = 0;
+		SDL_GetWindowSize(window, &w, &h);
+		if (w < 1 || h < 1)
+			SDL_SetWindowSize(window, max(realwidth, BASEVIDWIDTH), max(realheight, BASEVIDHEIGHT));
+	}
+#endif
+
+	// Text input is per-window in SDL3; carry the current state over to the new window
+	I_SetTextInputMode(textinputmode);
 
 	I_SetBorderlessWindow();
 
@@ -1785,7 +1628,7 @@ static void Impl_SetWindowIcon(void)
 	{
 		return;
 	}
-	//SDL2STUB(); // Monster Iestyn: why is this stubbed?
+	//SDLSTUB(); // Monster Iestyn: why is this stubbed?
 	SDL_SetWindowIcon(window, icoSurface);
 }
 
@@ -1821,6 +1664,9 @@ void I_StartupGraphics(void)
 	COM_AddCommand ("vid_modelist", NULL, VID_Command_ModeList_f);
 	COM_AddCommand ("vid_mode", NULL, VID_Command_Mode_f);
 	CV_RegisterVar (&cv_vidwait);
+#ifdef HWRENDER_SDLGPU
+	CV_RegisterVar (&cv_gpupreferlowpower);
+#endif
 	CV_RegisterVar (&cv_stretch);
 	CV_RegisterVar (&cv_alwaysgrabmouse);
 	disable_mouse = M_CheckParm("-nomouse");
@@ -1830,7 +1676,7 @@ void I_StartupGraphics(void)
 
 #if !defined(HAVE_TTF)
 	// Previously audio was init here for questionable reasons?
-	if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0)
+	if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
 	{
 		CONS_Printf(M_GetText("Couldn't initialize SDL's Video System: %s\n"), SDL_GetError());
 		return;
@@ -1845,26 +1691,42 @@ void I_StartupGraphics(void)
 			strncasecmp(vd, "wii", 4) == 0 ||
 			strncasecmp(vd, "psl1ght", 8) == 0
 		))
-			framebuffer = SDL_TRUE;
+			framebuffer = true;
 	}
 
-#ifdef HWRENDER
+#ifdef HWRENDER_OPENGL
 	if (M_CheckParm("-opengl"))
 		chosenrendermode = rendermode = render_opengl;
-	else if (M_CheckParm("-software"))
+	else
+#endif
+#ifdef HWRENDER_SDLGPU
+	if (M_CheckParm("-sdlgpu"))
+		chosenrendermode = rendermode = render_sdlgpu;
+	else
+#endif
+#ifdef HWRENDER
+	if (M_CheckParm("-software"))
 #endif
 		chosenrendermode = rendermode = render_soft;
 
-	usesdl2soft = M_CheckParm("-softblit");
+	usesoftrenderer = M_CheckParm("-softblit");
 	borderlesswindow = M_CheckParm("-borderless");
 
 	//SDL_EnableKeyRepeat(SDL_DEFAULT_REPEAT_DELAY>>1,SDL_DEFAULT_REPEAT_INTERVAL<<2);
 	//VID_Command_ModeList_f();
 #ifdef HWRENDER
 	if (M_CheckParm("-nogl"))
-		vid.glstate = VID_GL_LIBRARY_ERROR; // Don't startup OpenGL
-	else if (chosenrendermode == render_opengl)
-		VID_StartupOpenGL();
+	{
+		// Don't startup OpenGL
+		sdlhwbackend_t *glbackend = SDLHW_GetBackend(render_opengl);
+		if (glbackend)
+			glbackend->state = VID_GL_LIBRARY_ERROR;
+		if (chosenrendermode == render_opengl)
+			chosenrendermode = rendermode = render_soft;
+		vid.glstate = VID_GL_LIBRARY_ERROR;
+	}
+	if (RENDERMODE_IS_HARDWARE(chosenrendermode))
+		VID_StartupHardware(chosenrendermode);
 #endif
 	// Fury: we do window initialization after GL setup to allow
 	// SDL_GL_LoadLibrary to work well on Windows
@@ -1897,7 +1759,7 @@ void I_StartupGraphics(void)
 #endif
 
 	if (M_CheckParm("-nomousegrab"))
-		mousegrabok = SDL_FALSE;
+		mousegrabok = false;
 #if 0 // defined (_DEBUG)
 	else
 	{
@@ -1905,7 +1767,7 @@ void I_StartupGraphics(void)
 		if (!M_CheckParm("-mousegrab") &&
 		    *strncpy(videodriver, SDL_GetCurrentVideoDriver(), 4) != '\0' &&
 		    strncasecmp("x11",videodriver,4) == 0)
-			mousegrabok = SDL_FALSE; //X11's XGrabPointer not good
+			mousegrabok = false; //X11's XGrabPointer not good
 	}
 #endif
 	realwidth = (Uint16)vid.width;
@@ -1922,59 +1784,67 @@ void I_StartupGraphics(void)
 	graphics_started = true;
 }
 
-void VID_StartupOpenGL(void)
+INT32 VID_HardwareState(rendermode_t mode)
 {
 #ifdef HWRENDER
-	static boolean glstartup = false;
-	if (!glstartup)
+	const sdlhwbackend_t *backend = SDLHW_GetBackend(mode);
+	if (backend)
+		return backend->state;
+#else
+	(void)mode;
+#endif
+	return -1; // VID_GL_LIBRARY_ERROR
+}
+
+const char *VID_HardwareName(rendermode_t mode)
+{
+#ifdef HWRENDER
+	const sdlhwbackend_t *backend = SDLHW_GetBackend(mode);
+	if (backend)
+		return backend->name;
+#else
+	(void)mode;
+#endif
+	return "Hardware";
+}
+
+void VID_StartupHardware(rendermode_t mode)
+{
+#ifdef HWRENDER
+	sdlhwbackend_t *backend = SDLHW_GetBackend(mode);
+
+	if (!backend || backend->state == VID_GL_LIBRARY_ERROR)
+		return;
+
+	if (backend->state == VID_GL_LIBRARY_NOTLOADED)
 	{
-		CONS_Printf("VID_StartupOpenGL()...\n");
-		HWD.pfnInit             = hwSym("Init",NULL);
-		HWD.pfnFinishUpdate     = NULL;
-		HWD.pfnDraw2DLine       = hwSym("Draw2DLine",NULL);
-		HWD.pfnDrawPolygon      = hwSym("DrawPolygon",NULL);
-		HWD.pfnDrawIndexedTriangles = hwSym("DrawIndexedTriangles",NULL);
-		HWD.pfnRenderSkyDome    = hwSym("RenderSkyDome",NULL);
-		HWD.pfnSetBlend         = hwSym("SetBlend",NULL);
-		HWD.pfnClearBuffer      = hwSym("ClearBuffer",NULL);
-		HWD.pfnSetTexture       = hwSym("SetTexture",NULL);
-		HWD.pfnUpdateTexture    = hwSym("UpdateTexture",NULL);
-		HWD.pfnReadScreenTexture= hwSym("ReadScreenTexture",NULL);
-		HWD.pfnGClipRect        = hwSym("GClipRect",NULL);
-		HWD.pfnClearMipMapCache = hwSym("ClearMipMapCache",NULL);
-		HWD.pfnSetSpecialState  = hwSym("SetSpecialState",NULL);
-		HWD.pfnSetTexturePalette= hwSym("SetTexturePalette",NULL);
-		HWD.pfnGetTextureUsed   = hwSym("GetTextureUsed",NULL);
-		HWD.pfnDrawModel        = hwSym("DrawModel",NULL);
-		HWD.pfnCreateModelVBOs  = hwSym("CreateModelVBOs",NULL);
-		HWD.pfnSetTransform     = hwSym("SetTransform",NULL);
-		HWD.pfnPostImgRedraw    = hwSym("PostImgRedraw",NULL);
-		HWD.pfnFlushScreenTextures=hwSym("FlushScreenTextures",NULL);
-		HWD.pfnDoScreenWipe     = hwSym("DoScreenWipe",NULL);
-		HWD.pfnDrawScreenTexture= hwSym("DrawScreenTexture",NULL);
-		HWD.pfnMakeScreenTexture= hwSym("MakeScreenTexture",NULL);
-		HWD.pfnDrawScreenFinalTexture=hwSym("DrawScreenFinalTexture",NULL);
-		HWD.pfnInitShaders      = hwSym("InitShaders",NULL);
-		HWD.pfnLoadShader       = hwSym("LoadShader",NULL);
-		HWD.pfnCompileShader    = hwSym("CompileShader",NULL);
-		HWD.pfnSetShader = hwSym("SetShader",NULL);
-		HWD.pfnUnSetShader = hwSym("UnSetShader",NULL);
-		HWD.pfnSetShaderInfo    = hwSym("SetShaderInfo",NULL);
-		HWD.pfnSetPaletteLookup = hwSym("SetPaletteLookup",NULL);
-		HWD.pfnCreateLightTable = hwSym("CreateLightTable",NULL);
-		HWD.pfnUpdateLightTable = hwSym("UpdateLightTable",NULL);
-		HWD.pfnClearLightTables = hwSym("ClearLightTables",NULL);
-		HWD.pfnSetScreenPalette = hwSym("SetScreenPalette",NULL);
+		struct hwdriver_s driver;
 
-		vid.glstate = HWD.pfnInit() ? VID_GL_LIBRARY_LOADED : VID_GL_LIBRARY_ERROR; // let load the OpenGL library
+		CONS_Printf("VID_StartupHardware(%s)...\n", backend->name);
 
-		if (vid.glstate == VID_GL_LIBRARY_ERROR)
+		memset(&driver, 0, sizeof (driver));
+		backend->FillDriver(&driver);
+
+		// let load the library
+		backend->state = (driver.pfnInit && driver.pfnInit()) ? VID_GL_LIBRARY_LOADED : VID_GL_LIBRARY_ERROR;
+
+		if (backend->state == VID_GL_LIBRARY_ERROR)
 		{
+			// Whatever the driver was bound to is still good.
+			if (vid.glstate == VID_GL_LIBRARY_NOTLOADED)
+				vid.glstate = VID_GL_LIBRARY_ERROR;
 			rendermode = render_soft;
 			setrenderneeded = 0;
+			return;
 		}
-		glstartup = true;
 	}
+
+	// Bind the hardware driver to this backend.
+	// Only the table is replaced, so this is cheap, and it's what makes switching between backends possible.
+	backend->FillDriver(&HWD);
+	vid.glstate = VID_GL_LIBRARY_LOADED;
+#else
+	(void)mode;
 #endif
 }
 
@@ -1983,11 +1853,11 @@ void I_ShutdownGraphics(void)
 	const rendermode_t oldrendermode = rendermode;
 
 	rendermode = render_none;
-	if (icoSurface) SDL_FreeSurface(icoSurface);
+	if (icoSurface) SDL_DestroySurface(icoSurface);
 	icoSurface = NULL;
 	if (oldrendermode == render_soft)
 	{
-		if (vidSurface) SDL_FreeSurface(vidSurface);
+		if (vidSurface) SDL_DestroySurface(vidSurface);
 		vidSurface = NULL;
 		if (vid.buffer) free(vid.buffer);
 		vid.buffer = NULL;
@@ -2005,13 +1875,10 @@ void I_ShutdownGraphics(void)
 	I_OutputMsg("shut down\n");
 
 #ifdef HWRENDER
-	if (sdlglcontext)
-	{
-		SDL_GL_DeleteContext(sdlglcontext);
-	}
+	SDLHW_DestroyContexts();
 #endif
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
-	framebuffer = SDL_FALSE;
+	framebuffer = false;
 }
 
 UINT32 I_GetRefreshRate(void)
@@ -2026,23 +1893,44 @@ UINT32 I_GetRefreshRate(void)
 
 static void Impl_SetVsync(void)
 {
-#if SDL_VERSION_ATLEAST(2,0,18)
-	if (renderer)
-		SDL_RenderSetVSync(renderer, cv_vidwait.value);
-#endif
+	if (renderer && !usesoftrenderer)
+		SDL_SetRenderVSync(renderer, cv_vidwait.value ? 1 : 0);
 }
 
 void I_SetBorderlessWindow(void)
 {
-	SDL_bool bordered = (cv_fullscreen.value == 2) ? SDL_FALSE : SDL_TRUE;
-	SDL_SetWindowBordered(window, bordered);
+	bool bordered = (cv_fullscreen.value == 2) ? false : true;
+	if (window)
+		SDL_SetWindowBordered(window, bordered);
+}
+
+void I_SetTextInputMode(boolean active)
+{
+	textinputmode = active;
+
+	// SDL3 ties text input to a window; without one the state is applied on creation
+	if (window == NULL)
+		return;
+
+	if (active)
+		SDL_StartTextInput(window);
+	else
+		SDL_StopTextInput(window);
+}
+
+boolean I_GetTextInputMode(void)
+{
+	if (window == NULL)
+		return textinputmode;
+
+	return SDL_TextInputActive(window);
 }
 
 #endif
 
 
 #ifdef EMSCRIPTEN
-#include <SDL2/SDL.h>
+#include <SDL3/SDL.h>
 #include "../doomdef.h"
 #include "../i_video.h"
 
@@ -2064,12 +1952,21 @@ EMSCRIPTEN_KEEPALIVE void inject_text(const char *text)
     if (text == NULL || text[0] == '\0')
         return;
 
+    // SDL3's text events only point to their text, which must stay valid until the event is handled
+    static char texts[16][32];
+    static int next = 0;
+    char *copy = texts[next];
+    next = (next + 1) % 16;
+
     SDL_Event event;
     SDL_zero(event);
-    event.type = SDL_TEXTINPUT;
+    event.type = SDL_EVENT_TEXT_INPUT;
+    event.text.windowID = SDL_GetWindowID(window);
     
-    // SDL_TEXTINPUT holds up to 32 bytes of UTF-8 in event.text.text
-    strncpy(event.text.text, text, sizeof(event.text.text) - 1);
+    // Up to 32 bytes of UTF-8, as SDL2's SDL_TEXTINPUT held
+    strncpy(copy, text, sizeof(texts[0]) - 1);
+    copy[sizeof(texts[0]) - 1] = '\0';
+    event.text.text = copy;
     
     SDL_PushEvent(&event);
 }
@@ -2100,7 +1997,7 @@ void EMSCRIPTEN_KEEPALIVE unlock_mouse(void)
 
 void EMSCRIPTEN_KEEPALIVE SRB2_AddMouseDelta(int dx, int dy)
 {
-	SDL_SetWindowGrab(window, SDL_TRUE);
+	SDL_SetWindowMouseGrab(window, true);
 
 	event_t event;
 	//SDL_memset(&event, 0, sizeof(event_t));
@@ -2114,9 +2011,10 @@ void EMSCRIPTEN_KEEPALIVE SRB2_AddMouseDelta(int dx, int dy)
 void EMSCRIPTEN_KEEPALIVE mouse_button_down(int button)
 {
 	SDL_Event event;
-	event.type = SDL_MOUSEBUTTONDOWN;
+	SDL_zero(event);
+	event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
 	event.button.button = button + 1; // SDL buttons are 1-based
-	event.button.state = SDL_PRESSED;
+	event.button.down = true;
 	event.button.x = 0;
 	event.button.y = 0;
 	SDL_PushEvent(&event);
@@ -2125,9 +2023,10 @@ void EMSCRIPTEN_KEEPALIVE mouse_button_down(int button)
 void EMSCRIPTEN_KEEPALIVE mouse_button_up(int button)
 {
 	SDL_Event event;
-	event.type = SDL_MOUSEBUTTONUP;
+	SDL_zero(event);
+	event.type = SDL_EVENT_MOUSE_BUTTON_UP;
 	event.button.button = button + 1;
-	event.button.state = SDL_RELEASED;
+	event.button.down = false;
 	event.button.x = 0;
 	event.button.y = 0;
 	SDL_PushEvent(&event);
@@ -2136,7 +2035,8 @@ void EMSCRIPTEN_KEEPALIVE mouse_button_up(int button)
 void EMSCRIPTEN_KEEPALIVE mouse_wheel(int delta)
 {
 	SDL_Event event;
-	event.type = SDL_MOUSEWHEEL;
+	SDL_zero(event);
+	event.type = SDL_EVENT_MOUSE_WHEEL;
 	event.wheel.y = -delta; // Positive for up in SDL, but JS deltaY positive for down
 	event.wheel.x = 0;
 	SDL_PushEvent(&event);
@@ -2145,7 +2045,8 @@ void EMSCRIPTEN_KEEPALIVE mouse_wheel(int delta)
 void EMSCRIPTEN_KEEPALIVE mouse_wheel_xy(int dx, int dy)
 {
 	SDL_Event event;
-	event.type = SDL_MOUSEWHEEL;
+	SDL_zero(event);
+	event.type = SDL_EVENT_MOUSE_WHEEL;
 	event.wheel.x = -dx; // Assuming similar convention
 	event.wheel.y = -dy;
 	SDL_PushEvent(&event);

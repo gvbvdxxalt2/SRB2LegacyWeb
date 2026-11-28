@@ -15,8 +15,42 @@ opts+=-DPARANOIA -DRANGECHECK
 endif
 
 ifndef NOHW
+ifdef NOOPENGL
+ifdef NOSDLGPU
+$(error NOOPENGL=1 and NOSDLGPU=1 leave no hardware renderer: use NOHW=1 instead)
+endif
+endif
 opts+=-DHWRENDER
 sources+=$(call List,hardware/Sourcefile)
+ifndef NOOPENGL
+opts+=-DHWRENDER_OPENGL
+sources+=hardware/r_opengl/r_opengl.c
+endif
+ifndef NOSDLGPU
+opts+=-DHWRENDER_SDLGPU
+sources+=hardware/r_sdlgpu/r_sdlgpu.c
+sources+=hardware/r_sdlgpu/gpu_glsl.c
+# only the shader formats of the platform's graphics APIs are built in
+ifdef MACOS
+sdlgpu_formats:=msl
+opts+=-DSDLGPU_MSL
+else ifdef MINGW
+sdlgpu_formats:=spirv dxil
+opts+=-DSDLGPU_SPIRV -DSDLGPU_DXIL
+else
+sdlgpu_formats:=spirv
+opts+=-DSDLGPU_SPIRV
+endif
+sources+=$(foreach format,$(sdlgpu_formats),hardware/r_sdlgpu/precompiled/$(format).c)
+ifdef HAVE_SHADERC
+opts+=-DHAVE_SHADERC
+libs+=-lshaderc_shared
+endif
+ifdef HAVE_SPIRV_CROSS
+opts+=-DHAVE_SPIRV_CROSS $(call Spirv_cross_cflags,$(PKG_CONFIG))
+libs+=$(call Spirv_cross_libs,$(PKG_CONFIG),$(if $(MACOS),-lc++,-lstdc++))
+endif
+endif
 endif
 
 ifndef NOMD5

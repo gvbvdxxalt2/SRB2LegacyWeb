@@ -27,15 +27,11 @@
 
 #ifdef HAVE_SDL
 
-#include "SDL.h"
-
-#ifndef NOLOADSO
-#include "SDL_loadso.h"
-#endif
+#include <SDL3/SDL.h>
 
 #define  _CREATE_DLL_  // necessary for Unix AND Windows
 
-#ifdef HWRENDER
+#ifdef HWRENDER_OPENGL
 #include "../hardware/hw_drv.h"
 #include "ogl_sdl.h"
 #ifdef STATIC_OPENGL
@@ -65,7 +61,7 @@
 void *hwSym(const char *funcName,void *handle)
 {
 	void *funcPointer = NULL;
-#ifdef HWRENDER
+#ifdef HWRENDER_OPENGL // the OpenGL driver is the only one looked up by name
 	if (0 == strcmp("SetTexturePalette", funcName))
                 funcPointer = &OglSdlSetPalette;
 	GETFUNC(Init);
@@ -93,6 +89,7 @@ void *hwSym(const char *funcName,void *handle)
 	GETFUNC(DrawScreenFinalTexture);
 	GETFUNC(InitShaders);
 	GETFUNC(LoadShader);
+	GETFUNC(LoadShaderBinary);
 	GETFUNC(CompileShader);
 	GETFUNC(SetShader);
 	GETFUNC(UnSetShader);
@@ -103,10 +100,10 @@ void *hwSym(const char *funcName,void *handle)
 	GETFUNC(UpdateLightTable);
 	GETFUNC(ClearLightTables);
 	GETFUNC(SetScreenPalette);
-#else //HWRENDER
+#else //HWRENDER_OPENGL
 	if (0 == strcmp("FinishUpdate", funcName))
 		return funcPointer; //&FinishUpdate;
-#endif //!HWRENDER
+#endif //!HWRENDER_OPENGL
 #ifdef STATIC3DS
 	GETFUNC(Startup);
 	GETFUNC(AddSfx);
@@ -132,7 +129,7 @@ void *hwSym(const char *funcName,void *handle)
 		funcPointer = handle;
 #else
 	else if (handle)
-		funcPointer = SDL_LoadFunction(handle,funcName);
+		funcPointer = (void *)(size_t)SDL_LoadFunction(handle,funcName);
 #endif
 	if (!funcPointer)
 		I_OutputMsg("hwSym for %s: %s\n", funcName, SDL_GetError());

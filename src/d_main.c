@@ -46,6 +46,7 @@
 #include "i_system.h"
 #include "i_time.h"
 #include "i_video.h"
+#include "i_gamepad.h"
 #include "i_threads.h"
 #include "m_argv.h"
 #include "m_menu.h"
@@ -943,6 +944,7 @@ void D_StartTitle(void)
 	gametype = GT_COOP;
 	paused = false;
 	advancedemo = false;
+	P_StopRumble(NULL);
 	F_StartTitleScreen();
 
 	// Reset the palette
@@ -1190,11 +1192,9 @@ void D_SRB2Main(void)
 
 	{
 		const char *userhome = D_Home(); //Alam: path to home
-#if defined(__ANDROID__)
-		strlcpy(srb2path, I_SharedStorageLocation(), sizeof(srb2path));
-#endif
+		const char *configdir = I_ConfigDir();
 
-		if (!userhome)
+		if (!userhome && !configdir)
 		{
 #if (defined (__unix__) || defined (__APPLE__) || defined (UNIXCOMMON)) && !defined (__CYGWIN__)
 			I_Error("Please set $HOME to your home directory\n");
@@ -1210,12 +1210,10 @@ void D_SRB2Main(void)
 			// use user specific config file
 			if (M_CheckParm("-workdir") && M_IsNextParm())
 				snprintf(srb2home, sizeof srb2home, "%s", M_GetNextParm());
+			else if (configdir)
+				snprintf(srb2home, sizeof srb2home, "%s", configdir);
 			else
-#ifdef DEFAULTDIR
-				snprintf(srb2home, sizeof srb2home, "%s", I_ConfigDir());
-#else
 				snprintf(srb2home, sizeof srb2home, "%s", userhome);
-#endif
 			snprintf(downloaddir, sizeof downloaddir, "%s" PATHSEP "DOWNLOAD", srb2home);
 			if (dedicated)
 				snprintf(configfile, sizeof configfile, "%s" PATHSEP "d"CONFIGFILENAME, srb2home);
@@ -1328,6 +1326,9 @@ void D_SRB2Main(void)
 	CONS_Printf("I_InitializeTime()...\n");
 	I_InitializeTime();
 
+	// Initializes the game logic side of gamepads
+	G_InitGamepads();
+
 	// Make backups of some SOCcable tables.
 	P_BackupTables();
 
@@ -1414,6 +1415,9 @@ void D_SRB2Main(void)
 
 	D_RegisterServerCommands();
 	D_RegisterClientCommands(); // be sure that this is called before D_CheckNetGame
+
+	I_InitGamepads();
+
 	R_RegisterEngineStuff();
 	S_RegisterSoundStuff();
 
@@ -1660,11 +1664,6 @@ const char *D_Home(void)
 	if (M_CheckParm("-home") && M_IsNextParm())
 		userhome = M_GetNextParm();
 	else
-#ifdef ANDROID
-	if (I_SharedStorageLocation())
-		userhome = I_SharedStorageLocation();
-	else
-#endif
 	{
 #if !(defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON))
 		if (FIL_FileOK(CONFIGFILENAME))

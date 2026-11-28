@@ -21,6 +21,8 @@ You'll need Node.JS installed, an Node.JS package manager of your choice (This g
 
 Linux tools (Command): `sudo apt install git cmake build-essential python3 unzip curl`
 
+The game uses the SDL3 libraries in `libs/`, so Emscripten's SDL ports aren't needed. Hardware rendering is the "SDL GPU" renderer, which needs a browser with WebGPU. Software rendering also works without it. `libs/SDL3/emscripten` is built for Emscripten 7.0.1, see [libs/SDL3/SRB2NOTE.txt](./libs/SDL3/SRB2NOTE.txt).
+
 Emscripten compiling (skippable if you already have build-wasm/bin files pre-built):
 
 1. `./get-assets.sh` (`chmod +x get-assets.sh` if it says permission denied) This downloads assets for the port, which will source from the windows release, it should automatically clean up the dll and exe files left over.

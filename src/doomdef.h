@@ -205,7 +205,7 @@ RELEASES \
 // to an increment in MODVERSION. This might never happen in practice.
 // If MODVERSION increases, set MINOREXECVERSION to 0.
 #define MAJOREXECVERSION MODVERSION
-#define MINOREXECVERSION 0
+#define MINOREXECVERSION 1
 // (It would have been nice to use VERSION and SUBVERSION but those are zero'd out for DEVELOP builds)
 
 // Macros
@@ -400,6 +400,7 @@ char *sizeu5(size_t num);
 #define M_sprintf Android_sprintf
 #define M_snprintf Android_snprintf
 #define M_vsnprintf Android_vsnprintf
+#define strtok Android_strtok
 #else
 #define M_sprintf sprintf
 #define M_snprintf snprintf

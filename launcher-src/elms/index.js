@@ -14,6 +14,7 @@ module.exports = [
   },
   {
     element: "canvas",
+    id: "canvas", // SDL looks for the canvas as "#canvas"
     className: "gameCanvas",
     gid: "gameCanvas",
     tabindex: "0",

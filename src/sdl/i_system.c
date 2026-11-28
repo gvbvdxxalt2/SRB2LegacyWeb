@@ -73,13 +73,12 @@ typedef LPVOID (WINAPI *p_MapViewOfFile) (HANDLE, DWORD, DWORD, DWORD, SIZE_T);
 
 #ifdef HAVE_SDL
 #define _MATH_DEFINES_DEFINED
-#include "SDL.h"
+#include <SDL3/SDL.h>
 
 #ifdef HAVE_TTF
 #include "i_ttf.h"
 #endif
 
-#include "SDL_cpuinfo.h"
 #define HAVE_SDLCPUINFO
 
 #if defined (__unix__) || defined(__APPLE__) || (defined (UNIXCOMMON) && !defined (__HAIKU__))
@@ -188,7 +187,7 @@ static char returnWadPath[256];
 #include "endtxt.h"
 #include "sdlmain.h"
 
-#include "../i_joy.h"
+#include "../i_gamepad.h"
 
 #include "../m_argv.h"
 #include "../r_main.h" // Uncapped
@@ -207,48 +206,14 @@ static char returnWadPath[256];
 // low as possible though.
 #define MIN_SLEEP_DURATION_MS 2.1
 
-/**	\brief	The JoyReset function
-
-	\param	JoySet	Joystick info to reset
-
-	\return	void
-*/
-static void JoyReset(SDLJoyInfo_t *JoySet)
-{
-	if (JoySet->dev)
-	{
-		SDL_JoystickClose(JoySet->dev);
-	}
-	JoySet->dev = NULL;
-	JoySet->oldjoy = -1;
-	JoySet->axises = JoySet->buttons = JoySet->hats = JoySet->balls = 0;
-	//JoySet->scale
-}
-
-/**	\brief First joystick up and running
-*/
-static INT32 joystick_started  = 0;
-
-/**	\brief SDL info about joystick 1
-*/
-SDLJoyInfo_t JoyInfo;
-
-
-/**	\brief Second joystick up and running
-*/
-static INT32 joystick2_started = 0;
-
-/**	\brief SDL inof about joystick 2
-*/
-SDLJoyInfo_t JoyInfo2;
-
 #ifdef HAVE_TERMIOS
 static INT32 fdmouse2 = -1;
 static INT32 mouse2_started = 0;
 #endif
 
-SDL_bool consolevent = SDL_FALSE;
-SDL_bool framebuffer = SDL_FALSE;
+bool consolevent = false;
+volatile sig_atomic_t quitsignal = 0;
+bool framebuffer = false;
 
 UINT8 keyboard_started = false;
 
@@ -338,11 +303,7 @@ static void write_backtrace(INT32 signal)
 
 int I_OpenURL(const char *url)
 {
-#if SDL_VERSION_ATLEAST(2,0,14)
-	return SDL_OpenURL(va("%s", url));
-#else
-	return -1;
-#endif
+	return SDL_OpenURL(va("%s", url)) ? 0 : -1;
 }
 
 static void I_ReportSignal(int num, int coredumped)
@@ -428,7 +389,7 @@ static void I_ReportSignal(int num, int coredumped)
 		NULL /* .colorScheme */
 	};
 
-	int buttonid;
+	int buttonid = 0;
 
 	SDL_ShowMessageBox(&messageboxdata, &buttonid);
 
@@ -451,16 +412,17 @@ FUNCNORETURN static ATTRNORETURN void signal_handler(INT32 num)
 }
 #endif
 
-FUNCNORETURN static ATTRNORETURN void quit_handler(int num)
+// Quitting from here could deadlock with whatever the signal interrupted, so I_OsPolling does it.
+// A second signal gets the default action, for when the game is stuck.
+static void quit_handler(int num)
 {
-	signal(num, SIG_DFL); //default signal action
-	raise(num);
-	I_Quit();
+	signal(num, SIG_DFL);
+	quitsignal = 1;
 }
 
 #ifdef HAVE_TERMIOS
 // TERMIOS console code from Quake3: thank you!
-SDL_bool stdin_active = SDL_TRUE;
+bool stdin_active = true;
 
 typedef struct
 {
@@ -566,7 +528,7 @@ static void I_ShutdownConsole(void)
 	if (consolevent)
 	{
 		I_OutputMsg("Shutdown tty console\n");
-		consolevent = SDL_FALSE;
+		consolevent = false;
 		tcsetattr (STDIN_FILENO, TCSADRAIN, &tty_tc);
 	}
 }
@@ -585,14 +547,14 @@ static void I_StartupConsole(void)
 	framebuffer = M_CheckParm("-framebuffer");
 
 	if (framebuffer)
-		consolevent = SDL_FALSE;
+		consolevent = false;
 
 	if (!consolevent) return;
 
 	if (isatty(STDIN_FILENO)!=1)
 	{
 		I_OutputMsg("stdin is not a tty, tty console mode failed\n");
-		consolevent = SDL_FALSE;
+		consolevent = false;
 		return;
 	}
 	memset(&tty_con, 0x00, sizeof(tty_con));
@@ -795,7 +757,7 @@ static void I_StartupConsole(void)
 	if (gotConsole)
 	{
 		SetConsoleTitleA("SRB2 Console");
-		consolevent = SDL_TRUE;
+		consolevent = true;
 	}
 
 	//Let get the real console HANDLE, because Mingw's Bash is bad!
@@ -828,7 +790,7 @@ static inline void I_StartupConsole(void)
 	framebuffer = M_CheckParm("-framebuffer");
 
 	if (framebuffer)
-		consolevent = SDL_FALSE;
+		consolevent = false;
 }
 static inline void I_ShutdownConsole(void){}
 #endif
@@ -1017,6 +979,11 @@ INT32 I_GetKey (void)
 			rc = ev->data1;
 			continue;
 		}
+		else if (ev->type == ev_gamepad_down)
+		{
+			rc = KEY_GAMEPAD + ev->data1;
+			continue;
+		}
 	}
 
 	return rc;
@@ -1032,778 +999,16 @@ const char *I_GetPlatform(void)
 	return SDL_GetPlatform();
 }
 
-//
-// I_JoyScale
-//
-void I_JoyScale(void)
-{
-	Joystick.bGamepadStyle = cv_joyscale.value==0;
-	JoyInfo.scale = Joystick.bGamepadStyle?1:cv_joyscale.value;
-}
-
-void I_JoyScale2(void)
-{
-	Joystick2.bGamepadStyle = cv_joyscale2.value==0;
-	JoyInfo2.scale = Joystick2.bGamepadStyle?1:cv_joyscale2.value;
-}
-
-#ifdef MOBILE_PLATFORM
-// used to filter accelerometers from the index of joysticks
-static boolean I_IsJoystickAccelerometer(const char *name)
-{
-	return (name && (!strcmp(name, "Android Accelerometer") || !strcmp(name, "iOS Accelerometer")));
-}
-#endif
-
-// "real joystick" means anything that is an actual gamepad and not an accelerometer
-static INT32 I_NumRealJoys(void)
-{
-#ifdef MOBILE_PLATFORM
-	INT32 raw, filtered = 0;
-	INT32 count = SDL_NumJoysticks();
-	for (raw = 0; raw < count; raw++)
-		if (!I_IsJoystickAccelerometer(SDL_JoystickNameForIndex(raw)))
-			filtered++;
-	return filtered;
-#else
-	return SDL_NumJoysticks();
-#endif
-}
-
-static INT32 I_RawJoyIndex(INT32 filteredIndex)
-{
-#ifdef MOBILE_PLATFORM
-	INT32 raw, seen = 0;
-	INT32 count = SDL_NumJoysticks();
-	if (filteredIndex < 0)
-		return -1;
-	for (raw = 0; raw < count; raw++)
-	{
-		if (I_IsJoystickAccelerometer(SDL_JoystickNameForIndex(raw)))
-			continue;
-		if (seen == filteredIndex)
-			return raw;
-		seen++;
-	}
-	return -1;
-#else
-	return filteredIndex;
-#endif
-}
-
-static INT32 I_FilteredJoyIndex(INT32 rawIndex)
-{
-#ifdef MOBILE_PLATFORM
-	INT32 raw, seen = 0;
-	if (I_IsJoystickAccelerometer(SDL_JoystickNameForIndex(rawIndex)))
-		return -1;
-	for (raw = 0; raw < rawIndex; raw++)
-		if (!I_IsJoystickAccelerometer(SDL_JoystickNameForIndex(raw)))
-			seen++;
-	return seen;
-#else
-	return rawIndex;
-#endif
-}
-
-// Cheat to get the device index for a joystick handle
-INT32 I_GetJoystickDeviceIndex(SDL_Joystick *dev)
-{
-	INT32 i, count = SDL_NumJoysticks();
-
-	for (i = 0; dev && i < count; i++)
-	{
-		SDL_Joystick *test = SDL_JoystickOpen(i);
-		if (test && test == dev)
-			return I_FilteredJoyIndex(i);
-		else if (JoyInfo.dev != test && JoyInfo2.dev != test)
-			SDL_JoystickClose(test);
-	}
-
-	return -1;
-}
-
-/**	\brief Joystick 1 buttons states
-*/
-static UINT64 lastjoybuttons = 0;
-
-/**	\brief Joystick 1 hats state
-*/
-static UINT64 lastjoyhats = 0;
-
-/**	\brief	Shuts down joystick 1
-
-
-	\return void
-
-
-*/
-void I_ShutdownJoystick(void)
-{
-	INT32 i;
-	event_t event;
-	event.type=ev_keyup;
-	event.data2 = 0;
-	event.data3 = 0;
-
-	lastjoybuttons = lastjoyhats = 0;
-
-	// emulate the up of all joystick buttons
-	for (i=0;i<JOYBUTTONS;i++)
-	{
-		event.data1=KEY_JOY1+i;
-		D_PostEvent(&event);
-	}
-
-	// emulate the up of all joystick hats
-	for (i=0;i<JOYHATS*4;i++)
-	{
-		event.data1=KEY_HAT1+i;
-		D_PostEvent(&event);
-	}
-
-	// reset joystick position
-	event.type = ev_joystick;
-	for (i=0;i<JOYAXISSET; i++)
-	{
-		event.data1 = i;
-		D_PostEvent(&event);
-	}
-
-	joystick_started = 0;
-	JoyReset(&JoyInfo);
-
-	// don't shut down the subsystem here, because hotplugging
-}
-
-void I_GetJoystickEvents(void)
-{
-	static event_t event = {0,0,0,0};
-	INT32 i = 0;
-	UINT64 joyhats = 0;
-#if 0
-	UINT64 joybuttons = 0;
-	Sint16 axisx, axisy;
-#endif
-
-	if (!joystick_started) return;
-
-	if (!JoyInfo.dev) //I_ShutdownJoystick();
-		return;
-
-#if 0
-	//faB: look for as much buttons as g_input code supports,
-	//  we don't use the others
-	for (i = JoyInfo.buttons - 1; i >= 0; i--)
-	{
-		joybuttons <<= 1;
-		if (SDL_JoystickGetButton(JoyInfo.dev,i))
-			joybuttons |= 1;
-	}
-
-	if (joybuttons != lastjoybuttons)
-	{
-		INT64 j = 1; // keep only bits that changed since last time
-		INT64 newbuttons = joybuttons ^ lastjoybuttons;
-		lastjoybuttons = joybuttons;
-
-		for (i = 0; i < JOYBUTTONS; i++, j <<= 1)
-		{
-			if (newbuttons & j) // button changed state?
-			{
-				if (joybuttons & j)
-					event.type = ev_keydown;
-				else
-					event.type = ev_keyup;
-				event.data1 = KEY_JOY1 + i;
-				D_PostEvent(&event);
-			}
-		}
-	}
-#endif
-
-	for (i = JoyInfo.hats - 1; i >= 0; i--)
-	{
-		Uint8 hat = SDL_JoystickGetHat(JoyInfo.dev, i);
-
-		if (hat & SDL_HAT_UP   ) joyhats|=(UINT64)0x1<<(0 + 4*i);
-		if (hat & SDL_HAT_DOWN ) joyhats|=(UINT64)0x1<<(1 + 4*i);
-		if (hat & SDL_HAT_LEFT ) joyhats|=(UINT64)0x1<<(2 + 4*i);
-		if (hat & SDL_HAT_RIGHT) joyhats|=(UINT64)0x1<<(3 + 4*i);
-	}
-
-	if (joyhats != lastjoyhats)
-	{
-		INT64 j = 1; // keep only bits that changed since last time
-		INT64 newhats = joyhats ^ lastjoyhats;
-		lastjoyhats = joyhats;
-
-		for (i = 0; i < JOYHATS*4; i++, j <<= 1)
-		{
-			if (newhats & j) // hat changed state?
-			{
-				if (joyhats & j)
-					event.type = ev_keydown;
-				else
-					event.type = ev_keyup;
-				event.data1 = KEY_HAT1 + i;
-				D_PostEvent(&event);
-			}
-		}
-	}
-
-#if 0
-	// send joystick axis positions
-	event.type = ev_joystick;
-
-	for (i = JOYAXISSET - 1; i >= 0; i--)
-	{
-		event.data1 = i;
-		if (i*2 + 1 <= JoyInfo.axises)
-			axisx = SDL_JoystickGetAxis(JoyInfo.dev, i*2 + 0);
-		else axisx = 0;
-		if (i*2 + 2 <= JoyInfo.axises)
-			axisy = SDL_JoystickGetAxis(JoyInfo.dev, i*2 + 1);
-		else axisy = 0;
-
-
-		// -32768 to 32767
-		axisx = axisx/32;
-		axisy = axisy/32;
-
-
-		if (Joystick.bGamepadStyle)
-		{
-			// gamepad control type, on or off, live or die
-			if (axisx < -(JOYAXISRANGE/2))
-				event.data2 = -1;
-			else if (axisx > (JOYAXISRANGE/2))
-				event.data2 = 1;
-			else event.data2 = 0;
-			if (axisy < -(JOYAXISRANGE/2))
-				event.data3 = -1;
-			else if (axisy > (JOYAXISRANGE/2))
-				event.data3 = 1;
-			else event.data3 = 0;
-		}
-		else
-		{
-
-			axisx = JoyInfo.scale?((axisx/JoyInfo.scale)*JoyInfo.scale):axisx;
-			axisy = JoyInfo.scale?((axisy/JoyInfo.scale)*JoyInfo.scale):axisy;
-
-#ifdef SDL_JDEADZONE
-			if (-SDL_JDEADZONE <= axisx && axisx <= SDL_JDEADZONE) axisx = 0;
-			if (-SDL_JDEADZONE <= axisy && axisy <= SDL_JDEADZONE) axisy = 0;
-#endif
-
-			// analog control style , just send the raw data
-			event.data2 = axisx; // x axis
-			event.data3 = axisy; // y axis
-		}
-		D_PostEvent(&event);
-	}
-#endif
-}
-
-/**	\brief	Open joystick handle
-
-	\param	fname	name of joystick
-
-	\return	axises
-
-
-*/
-static int joy_open(int joyindex)
-{
-	SDL_Joystick *newdev = NULL;
-	int num_joy = 0;
-
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == 0)
-	{
-		CONS_Printf(M_GetText("Joystick subsystem not started\n"));
-		return -1;
-	}
-
-	if (joyindex <= 0)
-		return -1;
-
-	num_joy = SDL_NumJoysticks();
-
-	if (num_joy == 0)
-	{
-		CONS_Printf("%s", M_GetText("Found no joysticks on this system\n"));
-		return -1;
-	}
-
-	newdev = SDL_JoystickOpen(I_RawJoyIndex(joyindex-1));
-
-	// Handle the edge case where the device <-> joystick index assignment can change due to hotplugging
-	// This indexing is SDL's responsibility and there's not much we can do about it.
-	//
-	// Example:
-	// 1. Plug Controller A   -> Index 0 opened
-	// 2. Plug Controller B   -> Index 1 opened
-	// 3. Unplug Controller A -> Index 0 closed, Index 1 active
-	// 4. Unplug Controller B -> Index 0 inactive, Index 1 closed
-	// 5. Plug Controller B   -> Index 0 opened
-	// 6. Plug Controller A   -> Index 0 REPLACED, opened as Controller A; Index 1 is now Controller B
-	if (JoyInfo.dev)
-	{
-		if (JoyInfo.dev == newdev // same device, nothing to do
-			|| (newdev == NULL && SDL_JoystickGetAttached(JoyInfo.dev))) // we failed, but already have a working device
-			return JoyInfo.axises;
-		// Else, we're changing devices, so send neutral joy events
-		CONS_Debug(DBG_GAMELOGIC, "Joystick1 device is changing; resetting events...\n");
-		I_ShutdownJoystick();
-	}
-
-	JoyInfo.dev = newdev;
-
-	if (JoyInfo.dev == NULL)
-	{
-		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick1: Couldn't open device - %s\n"), SDL_GetError());
-		return -1;
-	}
-	else
-	{
-		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick1: %s\n"), SDL_JoystickName(JoyInfo.dev));
-		JoyInfo.axises = SDL_JoystickNumAxes(JoyInfo.dev);
-		if (JoyInfo.axises > JOYAXISSET*2)
-			JoyInfo.axises = JOYAXISSET*2;
-	/*		if (joyaxes<2)
-		{
-			I_OutputMsg("Not enought axes?\n");
-			return 0;
-		}*/
-
-		JoyInfo.buttons = SDL_JoystickNumButtons(JoyInfo.dev);
-		if (JoyInfo.buttons > JOYBUTTONS)
-			JoyInfo.buttons = JOYBUTTONS;
-
-		JoyInfo.hats = SDL_JoystickNumHats(JoyInfo.dev);
-		if (JoyInfo.hats > JOYHATS)
-			JoyInfo.hats = JOYHATS;
-
-		JoyInfo.balls = SDL_JoystickNumBalls(JoyInfo.dev);
-
-		//Joystick.bGamepadStyle = !stricmp(SDL_JoystickName(JoyInfo.dev), "pad");
-
-		return JoyInfo.axises;
-	}
-}
-
-//Joystick2
-
-/**	\brief Joystick 2 buttons states
-*/
-static UINT64 lastjoy2buttons = 0;
-
-/**	\brief Joystick 2 hats state
-*/
-static UINT64 lastjoy2hats = 0;
-
-/**	\brief	Shuts down joystick 2
-
-
-	\return	void
-*/
-void I_ShutdownJoystick2(void)
-{
-	INT32 i;
-	event_t event;
-	event.type = ev_keyup;
-	event.data2 = 0;
-	event.data3 = 0;
-
-	lastjoy2buttons = lastjoy2hats = 0;
-
-	// emulate the up of all joystick buttons
-	for (i = 0; i < JOYBUTTONS; i++)
-	{
-		event.data1 = KEY_2JOY1 + i;
-		D_PostEvent(&event);
-	}
-
-	// emulate the up of all joystick hats
-	for (i = 0; i < JOYHATS*4; i++)
-	{
-		event.data1 = KEY_2HAT1 + i;
-		D_PostEvent(&event);
-	}
-
-	// reset joystick position
-	event.type = ev_joystick2;
-	for (i = 0; i < JOYAXISSET; i++)
-	{
-		event.data1 = i;
-		D_PostEvent(&event);
-	}
-
-	joystick2_started = 0;
-	JoyReset(&JoyInfo2);
-
-	// don't shut down the subsystem here, because hotplugging
-}
-
-void I_GetJoystick2Events(void)
-{
-	static event_t event = {0,0,0,0};
-	INT32 i = 0;
-	UINT64 joyhats = 0;
-#if 0
-	INT64 joybuttons = 0;
-	INT32 axisx, axisy;
-#endif
-
-	if (!joystick2_started)
-		return;
-
-	if (!JoyInfo2.dev) //I_ShutdownJoystick2();
-		return;
-
-
-#if 0
-	//faB: look for as much buttons as g_input code supports,
-	//  we don't use the others
-	for (i = JoyInfo2.buttons - 1; i >= 0; i--)
-	{
-		joybuttons <<= 1;
-		if (SDL_JoystickGetButton(JoyInfo2.dev,i))
-			joybuttons |= 1;
-	}
-
-	if (joybuttons != lastjoy2buttons)
-	{
-		INT64 j = 1; // keep only bits that changed since last time
-		INT64 newbuttons = joybuttons ^ lastjoy2buttons;
-		lastjoy2buttons = joybuttons;
-
-		for (i = 0; i < JOYBUTTONS; i++, j <<= 1)
-		{
-			if (newbuttons & j) // button changed state?
-			{
-				if (joybuttons & j)
-					event.type = ev_keydown;
-				else
-					event.type = ev_keyup;
-				event.data1 = KEY_2JOY1 + i;
-				D_PostEvent(&event);
-			}
-		}
-	}
-#endif
-
-	for (i = JoyInfo2.hats - 1; i >= 0; i--)
-	{
-		Uint8 hat = SDL_JoystickGetHat(JoyInfo2.dev, i);
-
-		if (hat & SDL_HAT_UP   ) joyhats|=(UINT64)0x1<<(0 + 4*i);
-		if (hat & SDL_HAT_DOWN ) joyhats|=(UINT64)0x1<<(1 + 4*i);
-		if (hat & SDL_HAT_LEFT ) joyhats|=(UINT64)0x1<<(2 + 4*i);
-		if (hat & SDL_HAT_RIGHT) joyhats|=(UINT64)0x1<<(3 + 4*i);
-	}
-
-	if (joyhats != lastjoy2hats)
-	{
-		INT64 j = 1; // keep only bits that changed since last time
-		INT64 newhats = joyhats ^ lastjoy2hats;
-		lastjoy2hats = joyhats;
-
-		for (i = 0; i < JOYHATS*4; i++, j <<= 1)
-		{
-			if (newhats & j) // hat changed state?
-			{
-				if (joyhats & j)
-					event.type = ev_keydown;
-				else
-					event.type = ev_keyup;
-				event.data1 = KEY_2HAT1 + i;
-				D_PostEvent(&event);
-			}
-		}
-	}
-
-#if 0
-	// send joystick axis positions
-	event.type = ev_joystick2;
-
-	for (i = JOYAXISSET - 1; i >= 0; i--)
-	{
-		event.data1 = i;
-		if (i*2 + 1 <= JoyInfo2.axises)
-			axisx = SDL_JoystickGetAxis(JoyInfo2.dev, i*2 + 0);
-		else axisx = 0;
-		if (i*2 + 2 <= JoyInfo2.axises)
-			axisy = SDL_JoystickGetAxis(JoyInfo2.dev, i*2 + 1);
-		else axisy = 0;
-
-		// -32768 to 32767
-		axisx = axisx/32;
-		axisy = axisy/32;
-
-		if (Joystick2.bGamepadStyle)
-		{
-			// gamepad control type, on or off, live or die
-			if (axisx < -(JOYAXISRANGE/2))
-				event.data2 = -1;
-			else if (axisx > (JOYAXISRANGE/2))
-				event.data2 = 1;
-			else
-				event.data2 = 0;
-			if (axisy < -(JOYAXISRANGE/2))
-				event.data3 = -1;
-			else if (axisy > (JOYAXISRANGE/2))
-				event.data3 = 1;
-			else
-				event.data3 = 0;
-		}
-		else
-		{
-
-			axisx = JoyInfo2.scale?((axisx/JoyInfo2.scale)*JoyInfo2.scale):axisx;
-			axisy = JoyInfo2.scale?((axisy/JoyInfo2.scale)*JoyInfo2.scale):axisy;
-
-#ifdef SDL_JDEADZONE
-			if (-SDL_JDEADZONE <= axisx && axisx <= SDL_JDEADZONE) axisx = 0;
-			if (-SDL_JDEADZONE <= axisy && axisy <= SDL_JDEADZONE) axisy = 0;
-#endif
-
-			// analog control style , just send the raw data
-			event.data2 = axisx; // x axis
-			event.data3 = axisy; // y axis
-		}
-		D_PostEvent(&event);
-	}
-#endif
-}
-
-/**	\brief	Open joystick handle
-
-	\param	fname	name of joystick
-
-	\return	axises
-
-
-*/
-static int joy_open2(int joyindex)
-{
-	SDL_Joystick *newdev = NULL;
-	int num_joy = 0;
-
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == 0)
-	{
-		CONS_Printf(M_GetText("Joystick subsystem not started\n"));
-		return -1;
-	}
-
-	if (joyindex <= 0)
-		return -1;
-
-	num_joy = SDL_NumJoysticks();
-
-	if (num_joy == 0)
-	{
-		CONS_Printf("%s", M_GetText("Found no joysticks on this system\n"));
-		return -1;
-	}
-
-	newdev = SDL_JoystickOpen(I_RawJoyIndex(joyindex-1));
-
-	// Handle the edge case where the device <-> joystick index assignment can change due to hotplugging
-	// This indexing is SDL's responsibility and there's not much we can do about it.
-	//
-	// Example:
-	// 1. Plug Controller A   -> Index 0 opened
-	// 2. Plug Controller B   -> Index 1 opened
-	// 3. Unplug Controller A -> Index 0 closed, Index 1 active
-	// 4. Unplug Controller B -> Index 0 inactive, Index 1 closed
-	// 5. Plug Controller B   -> Index 0 opened
-	// 6. Plug Controller A   -> Index 0 REPLACED, opened as Controller A; Index 1 is now Controller B
-	if (JoyInfo2.dev)
-	{
-		if (JoyInfo2.dev == newdev // same device, nothing to do
-			|| (newdev == NULL && SDL_JoystickGetAttached(JoyInfo2.dev))) // we failed, but already have a working device
-			return JoyInfo.axises;
-		// Else, we're changing devices, so send neutral joy events
-		CONS_Debug(DBG_GAMELOGIC, "Joystick2 device is changing; resetting events...\n");
-		I_ShutdownJoystick2();
-	}
-
-	JoyInfo2.dev = newdev;
-
-	if (JoyInfo2.dev == NULL)
-	{
-		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick2: couldn't open device - %s\n"), SDL_GetError());
-		return -1;
-	}
-	else
-	{
-		CONS_Debug(DBG_GAMELOGIC, M_GetText("Joystick2: %s\n"), SDL_JoystickName(JoyInfo2.dev));
-		JoyInfo2.axises = SDL_JoystickNumAxes(JoyInfo2.dev);
-		if (JoyInfo2.axises > JOYAXISSET*2)
-			JoyInfo2.axises = JOYAXISSET*2;
-/*		if (joyaxes<2)
-		{
-			I_OutputMsg("Not enought axes?\n");
-			return 0;
-		}*/
-
-		JoyInfo2.buttons = SDL_JoystickNumButtons(JoyInfo2.dev);
-		if (JoyInfo2.buttons > JOYBUTTONS)
-			JoyInfo2.buttons = JOYBUTTONS;
-
-		JoyInfo2.hats = SDL_JoystickNumHats(JoyInfo2.dev);
-		if (JoyInfo2.hats > JOYHATS)
-			JoyInfo2.hats = JOYHATS;
-
-		JoyInfo2.balls = SDL_JoystickNumBalls(JoyInfo2.dev);
-
-		//Joystick.bGamepadStyle = !stricmp(SDL_JoystickName(JoyInfo2.dev), "pad");
-
-		return JoyInfo2.axises;
-	}
-}
-
-//
-// I_InitJoystick
-//
-void I_InitJoystick(void)
-{
-	SDL_Joystick *newjoy = NULL;
-
-	//I_ShutdownJoystick();
-	if (M_CheckParm("-nojoy"))
-		return;
-
-	{
-		char dbpath[1024];
-		sprintf(dbpath, "%s" PATHSEP "gamecontrollerdb.txt", srb2path);
-		SDL_GameControllerAddMappingsFromFile(dbpath);
-	}
-
-	{
-		char dbpath[1024];
-		sprintf(dbpath, "%s" PATHSEP "gamecontrollerdb_user.txt", srb2home);
-		SDL_GameControllerAddMappingsFromFile(dbpath);
-	}
-
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == 0)
-	{
-		CONS_Printf("I_InitJoystick()...\n");
-		SDL_SetHintWithPriority("SDL_XINPUT_ENABLED", "0", SDL_HINT_OVERRIDE);
-		if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) == -1)
-		{
-			CONS_Printf(M_GetText("Couldn't initialize joystick: %s\n"), SDL_GetError());
-			return;
-		}
-	}
-
-	if (cv_usejoystick.value)
-		newjoy = SDL_JoystickOpen(I_RawJoyIndex(cv_usejoystick.value-1));
-
-	if (newjoy && JoyInfo2.dev == newjoy) // don't override an active device
-		cv_usejoystick.value = I_GetJoystickDeviceIndex(JoyInfo.dev) + 1;
-	else if (newjoy && joy_open(cv_usejoystick.value) != -1)
-	{
-		// SDL's device indexes are unstable, so cv_usejoystick may not match
-		// the actual device index. So let's cheat a bit and find the device's current index.
-		JoyInfo.oldjoy = I_GetJoystickDeviceIndex(JoyInfo.dev) + 1;
-		joystick_started = 1;
-	}
-	else
-	{
-		if (JoyInfo.oldjoy)
-			I_ShutdownJoystick();
-		cv_usejoystick.value = 0;
-		joystick_started = 0;
-	}
-
-	if (JoyInfo.dev != newjoy && JoyInfo2.dev != newjoy)
-		SDL_JoystickClose(newjoy);
-}
-
-void I_InitJoystick2(void)
-{
-	SDL_Joystick *newjoy = NULL;
-
-	//I_ShutdownJoystick2();
-	if (M_CheckParm("-nojoy"))
-		return;
-
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == 0)
-	{
-		CONS_Printf("I_InitJoystick2()...\n");
-		SDL_SetHintWithPriority("SDL_XINPUT_ENABLED", "0", SDL_HINT_OVERRIDE);
-		if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) == -1)
-		{
-			CONS_Printf(M_GetText("Couldn't initialize joystick: %s\n"), SDL_GetError());
-			return;
-		}
-	}
-
-	if (cv_usejoystick2.value)
-		newjoy = SDL_JoystickOpen(I_RawJoyIndex(cv_usejoystick2.value-1));
-
-	if (newjoy && JoyInfo.dev == newjoy) // don't override an active device
-		cv_usejoystick2.value = I_GetJoystickDeviceIndex(JoyInfo2.dev) + 1;
-	else if (newjoy && joy_open2(cv_usejoystick2.value) != -1)
-	{
-		// SDL's device indexes are unstable, so cv_usejoystick may not match
-		// the actual device index. So let's cheat a bit and find the device's current index.
-		JoyInfo2.oldjoy = I_GetJoystickDeviceIndex(JoyInfo2.dev) + 1;
-		joystick2_started = 1;
-	}
-	else
-	{
-		if (JoyInfo2.oldjoy)
-			I_ShutdownJoystick2();
-		cv_usejoystick2.value = 0;
-		joystick2_started = 0;
-	}
-
-	if (JoyInfo.dev != newjoy && JoyInfo2.dev != newjoy)
-		SDL_JoystickClose(newjoy);
-}
-
 static void I_ShutdownInput(void)
 {
-	// Yes, the name is misleading: these send neutral events to
-	// clean up the unplugged joystick's input
-	// Note these methods are internal to this file, not called elsewhere.
-	I_ShutdownJoystick();
-	I_ShutdownJoystick2();
+	I_ShutdownGamepads();
 
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
+	if (SDL_WasInit(GAMEPAD_INIT_FLAGS) == GAMEPAD_INIT_FLAGS)
 	{
-		CONS_Printf("Shutting down joy system\n");
-		SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
-		I_OutputMsg("I_Joystick: SDL's Joystick system has been shutdown\n");
+		CONS_Printf("Shutting down gamepad system\n");
+		SDL_QuitSubSystem(GAMEPAD_INIT_FLAGS);
+		I_OutputMsg("I_Joystick: SDL's Gamepad system has been shutdown\n");
 	}
-}
-
-INT32 I_NumJoys(void)
-{
-	INT32 numjoy = 0;
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
-		numjoy = I_NumRealJoys();
-	return numjoy;
-}
-
-static char joyname[255]; // MAX_PATH; joystick name is straight from the driver
-
-const char *I_GetJoyName(INT32 joyindex)
-{
-	const char *tempname = NULL;
-	joyname[0] = 0;
-	joyindex--; //SDL's Joystick System starts at 0, not 1
-	if (SDL_WasInit(SDL_INIT_JOYSTICK) == SDL_INIT_JOYSTICK)
-	{
-		tempname = SDL_JoystickNameForIndex(I_RawJoyIndex(joyindex));
-		if (tempname)
-			strncpy(joyname, tempname, 254);
-	}
-	return joyname;
 }
 
 #ifndef NOMUMBLE
@@ -2265,37 +1470,6 @@ void I_StartupMouse2(void)
 #endif
 }
 
-void I_SetTextInputMode(boolean active)
-{
-	if (active)
-		SDL_StartTextInput();
-	else
-		SDL_StopTextInput();
-}
-
-boolean I_GetTextInputMode(void)
-{
-	boolean inputtextactive = (SDL_IsTextInputActive()) ? true : false;
-
-	return inputtextactive;
-}
-
-//
-// I_Tactile
-//
-void I_Tactile(FFType pFFType, const JoyFF_t *FFEffect)
-{
-	// UNUSED.
-	(void)pFFType;
-	(void)FFEffect;
-}
-
-void I_Tactile2(FFType pFFType, const JoyFF_t *FFEffect)
-{
-	// UNUSED.
-	(void)pFFType;
-	(void)FFEffect;
-}
 
 /**	\brief empty ticcmd for player 1
 */
@@ -2537,10 +1711,7 @@ static void I_Fork(void)
 
 INT32 I_StartupSystem(void)
 {
-	SDL_version SDLcompiled;
-	SDL_version SDLlinked;
-	SDL_VERSION(&SDLcompiled)
-	SDL_GetVersion(&SDLlinked);
+	const int SDLlinked = SDL_GetVersion();
 	I_StartupConsole();
 #ifdef NEWSIGNALHANDLER
 	// This is useful when debugging. It lets GDB attach to
@@ -2550,13 +1721,11 @@ INT32 I_StartupSystem(void)
 #endif
 	I_RegisterSignals();
 	I_OutputMsg("Compiled for SDL version: %d.%d.%d\n",
-	 SDLcompiled.major, SDLcompiled.minor, SDLcompiled.patch);
+	 SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_MICRO_VERSION);
 	I_OutputMsg("Linked with SDL version: %d.%d.%d\n",
-	 SDLlinked.major, SDLlinked.minor, SDLlinked.patch);
-#if SDL_VERSION_ATLEAST(2,0,18)
-	SDL_SetHint(SDL_HINT_APP_NAME, "SRB2 Legacy");
-#endif
-	if (SDL_Init(0) < 0)
+	 SDL_VERSIONNUM_MAJOR(SDLlinked), SDL_VERSIONNUM_MINOR(SDLlinked), SDL_VERSIONNUM_MICRO(SDLlinked));
+	SDL_SetAppMetadata("SRB2 Legacy", VERSIONSTRING, NULL);
+	if (!SDL_Init(0))
 		I_Error("SRB2: SDL System Error: %s", SDL_GetError()); //Alam: Oh no....
 #ifndef NOMUMBLE
 	I_SetupMumble();
@@ -2569,12 +1738,12 @@ INT32 I_StartupSystem(void)
 //
 void I_Quit(void)
 {
-	static SDL_bool quiting = SDL_FALSE;
+	static bool quiting = false;
 
 	/* prevent recursive I_Quit() */
 	if (quiting) goto death;
 	SDLforceUngrabMouse();
-	quiting = SDL_FALSE;
+	quiting = false;
 	M_SaveConfig(NULL); //save game config, cvars..
 #ifndef NONET
 	D_SaveBan(); // save the ban list
@@ -2915,7 +2084,7 @@ INT32 I_mkdir(const char *dirname, INT32 unixright)
 char *I_GetEnv(const char *name)
 {
 #ifdef NEED_SDL_GETENV
-	return SDL_getenv(name);
+	return (char *)(size_t)SDL_getenv(name);
 #else
 	return getenv(name);
 #endif
@@ -2924,7 +2093,15 @@ char *I_GetEnv(const char *name)
 INT32 I_PutEnv(char *variable)
 {
 #ifdef NEED_SDL_GETENV
-	return SDL_putenv(variable);
+	// SDL3 has no SDL_putenv; split "NAME=value" for SDL_setenv_unsafe
+	char *eq = strchr(variable, '=');
+	INT32 rc;
+	if (!eq)
+		return -1;
+	*eq = '\0';
+	rc = SDL_setenv_unsafe(variable, eq + 1, 1);
+	*eq = '=';
+	return rc;
 #else
 	return putenv(variable);
 #endif
@@ -3053,6 +2230,9 @@ const char *I_ConfigDir(void)
 	{
 		const char *home = D_Home();
 
+		if (!home)
+			return NULL;
+
 		// First, try legacy directory.
 		size_t basesize = strlen(home) + 1 + strlen(DEFAULTDIR) + 1;
 		base = malloc(basesize);
@@ -3083,6 +2263,8 @@ const char *I_ConfigDir(void)
 	}
 
 	return base;
+#elif defined(__ANDROID__)
+	return I_SharedStorageLocation();
 #else
 	return NULL;
 #endif
@@ -3169,6 +2351,142 @@ static const char *searchWad(const char *searchDir)
 }
 #endif
 
+#if defined(__ANDROID__)
+// Game data that can be packaged inside the APK's assets folder.
+static const char *bundledAssets[] = {
+	WADKEYWORD1,
+	"zones.dta",
+	"player.dta",
+	"rings.dta",
+	"patch.dta",
+	"legacy.pk3",
+	"music.dta",
+	NULL
+};
+
+#define BUNDLEDASSETSFOLDER "bundled"
+#define BUNDLEDASSETSSTAMP ".stamp"
+
+static boolean copyBundledAsset(const char *name, const char *dest)
+{
+	SDL_IOStream *in, *out;
+	char tmp[1024];
+	static Uint8 buf[1<<20];
+	size_t got;
+	boolean ok = true;
+
+	// Relative paths are read from the APK's assets
+	in = SDL_IOFromFile(name, "rb");
+	if (!in)
+	{
+		// Not in this APK, so don't keep a copy from an older one
+		SDL_RemovePath(dest);
+		return true;
+	}
+
+	snprintf(tmp, sizeof(tmp), "%s.tmp", dest);
+	out = SDL_IOFromFile(tmp, "wb");
+	if (!out)
+	{
+		SDL_CloseIO(in);
+		return false;
+	}
+
+	while ((got = SDL_ReadIO(in, buf, sizeof(buf))) > 0)
+	{
+		if (SDL_WriteIO(out, buf, got) != got)
+		{
+			ok = false;
+			break;
+		}
+	}
+	if (SDL_GetIOStatus(in) == SDL_IO_STATUS_ERROR)
+		ok = false;
+
+	SDL_CloseIO(in);
+	if (!SDL_CloseIO(out))
+		ok = false;
+
+	if (ok)
+		ok = SDL_RenamePath(tmp, dest);
+	if (!ok)
+		SDL_RemovePath(tmp);
+	return ok;
+}
+
+/**	\brief	Copy game data packaged in the APK to internal storage,
+		since WAD files have to be opened as regular files.
+		This is only done once per build.
+
+	\return	path to the copied data, or NULL if the APK has none
+*/
+static const char *extractBundledAssets(void)
+{
+	static char dir[1024];
+	char stamppath[1024], path[1024];
+	char stamp[256], oldstamp[256] = "";
+	const char *internal;
+	SDL_IOStream *io;
+	size_t i;
+
+	// Is the game data packaged at all?
+	io = SDL_IOFromFile(WADKEYWORD1, "rb");
+	if (!io)
+		return NULL;
+	SDL_CloseIO(io);
+
+	internal = SDL_GetAndroidInternalStoragePath();
+	if (!internal)
+		return NULL;
+
+	// Use a subfolder, because SDL_IOFromFile checks
+	// the root of internal storage before the APK's assets
+	snprintf(dir, sizeof(dir), "%s" PATHSEP BUNDLEDASSETSFOLDER, internal);
+	snprintf(stamppath, sizeof(stamppath), "%s" PATHSEP BUNDLEDASSETSSTAMP, dir);
+	snprintf(stamp, sizeof(stamp), "%s %s %s %s", compbranch, comprevision, compdate, comptime);
+
+	io = SDL_IOFromFile(stamppath, "rb");
+	if (io)
+	{
+		size_t len = SDL_ReadIO(io, oldstamp, sizeof(oldstamp) - 1);
+		oldstamp[len] = '\0';
+		SDL_CloseIO(io);
+	}
+
+	if (!strcmp(stamp, oldstamp) && isWadPathOk(dir))
+		return dir;
+
+	I_OutputMsg(",Copying packaged game data to %s...", dir);
+
+	SDL_RemovePath(stamppath);
+	if (!SDL_CreateDirectory(dir))
+	{
+		I_OutputMsg(" failed: %s", SDL_GetError());
+		return NULL;
+	}
+
+	for (i = 0; bundledAssets[i]; i++)
+	{
+		snprintf(path, sizeof(path), "%s" PATHSEP "%s", dir, bundledAssets[i]);
+		if (!copyBundledAsset(bundledAssets[i], path))
+		{
+			I_OutputMsg(" failed on %s: %s", bundledAssets[i], SDL_GetError());
+			return NULL;
+		}
+	}
+
+	io = SDL_IOFromFile(stamppath, "wb");
+	if (io)
+	{
+		SDL_WriteIO(io, stamp, strlen(stamp));
+		SDL_CloseIO(io);
+	}
+
+	I_OutputMsg(" done");
+	return dir;
+}
+#endif
+
 /**	\brief go through all possible paths and look for srb2.srb
 
   \return path to srb2.srb if any
@@ -3228,7 +2546,7 @@ static const char *locateWad(void)
 	WadPath = I_SharedStorageLocation();
 	if (WadPath)
 	{
-		I_OutputMsg("Shared storage: %s", WadPath);
+		I_OutputMsg(",Shared storage: %s", WadPath);
 		strcpy(returnWadPath, WadPath);
 		if (isWadPathOk(returnWadPath))
 			return returnWadPath;
@@ -3238,20 +2556,35 @@ static const char *locateWad(void)
 	WadPath = JNI_RemovableStoragePath();
 	if (WadPath)
 	{
-		I_OutputMsg("Removable storage: %s", WadPath);
+		I_OutputMsg(",Removable storage: %s", WadPath);
 		strcpy(returnWadPath, WadPath);
 		if (isWadPathOk(returnWadPath))
 			return returnWadPath;
 	}
 
-	// Access app-specific storage last
-	// This will always return the path, even if isWadPathOk would fail.
+	// Access app-specific storage
 	WadPath = I_AppStorageLocation();
 	if (WadPath)
 	{
-		I_OutputMsg("App-specific storage: %s", WadPath);
+		I_OutputMsg(",App-specific storage: %s", WadPath);
+		strcpy(returnWadPath, WadPath);
+		if (isWadPathOk(returnWadPath))
+			return returnWadPath;
+	}
+
+	// Use the game data packaged in the APK, if there is any
+	WadPath = extractBundledAssets();
+	if (WadPath)
+	{
+		I_OutputMsg(",Packaged data: %s", WadPath);
 		return WadPath;
 	}
+
+	// Fall back to app-specific storage
+	// This will always return the path, even if isWadPathOk would fail.
+	WadPath = I_AppStorageLocation();
+	if (WadPath)
+		return WadPath;
 #endif
 
 #ifdef DEFAULTDIR
@@ -3329,7 +2662,7 @@ const char *I_LocateWad(void)
 #if defined(__ANDROID__)
 const char *I_AppStorageLocation(void)
 {
-	return SDL_AndroidGetExternalStoragePath();
+	return SDL_GetAndroidExternalStoragePath();
 }
 
 #define SHAREDSTORAGEFOLDER "SRB2 Legacy"
@@ -3498,7 +2831,9 @@ INT32 I_CheckSystemPermission(const char *permission)
 
 INT32 I_RequestSystemPermission(const char *permission)
 {
-	if (SDL_AndroidRequestPermission(permission))
+	// SDL3 requests permissions asynchronously; the result is picked up
+	// later through I_CheckSystemPermission.
+	if (SDL_RequestAndroidPermission(permission, NULL, NULL))
 		return 1;
 
 	return 0;
