@@ -180,6 +180,7 @@ module.exports = [
   },
   {
     element: "canvas",
+    id: "canvas", // SDL looks for the canvas as "#canvas"
     className: "gameCanvas",
     gid: "gameCanvas",
     tabindex: "0",
@@ -1237,7 +1238,7 @@ async function downloadAndSaveAssets() {
 const RUNNING_CHECK_NAME = "srb2web_running_check";
 
 async function initGame() {
-  IDBFS = FS.filesystems.IDBFS;
+  IDBFS = window.IDBFS; // Emscripten's global, FS.filesystems is gone since 7.0.1
 
   await downloadAndSaveAssets();
 
